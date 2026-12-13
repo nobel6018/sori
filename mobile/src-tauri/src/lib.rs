@@ -573,6 +573,12 @@ async fn download_audio(app: AppHandle, id: String) -> CmdResult<()> {
         .map_err(err)?
 }
 
+/// 지금 받고 있는 오디오들. 상세 화면과 목록이 처음 열릴 때 읽는다
+#[tauri::command]
+fn audio_downloads(state: State<'_, AppState>) -> Vec<sync::AudioProgress> {
+    state.syncer.downloads()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -627,6 +633,7 @@ pub fn run() {
             choose_icloud_folder,
             use_local_only,
             download_audio,
+            audio_downloads,
         ])
         .run(tauri::generate_context!())
         .expect("error while running sori");

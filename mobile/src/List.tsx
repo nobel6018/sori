@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
 import { formatTime, startedAt } from "../../src/api";
 import { buildTagTree, matchesTag, TagNode, UNTAGGED } from "../../src/tags";
-import { RecordingItem, SyncStatus, syncLabel } from "./api";
+import { AudioProgress, RecordingItem, SyncStatus, syncLabel } from "./api";
 import { PullToRefresh } from "./PullToRefresh";
+import { downloadRatio, useAudioDownloads } from "./useAudioDownloads";
 
 const FILTER_KEY = "sori.tagFilter";
 
@@ -28,6 +29,7 @@ export function List({
   visible?: boolean;
 }) {
   const [filter, setFilter] = useState<string | null>(() => localStorage.getItem(FILTER_KEY));
+  const downloads = useAudioDownloads();
   const tree = useMemo(() => buildTagTree(recordings), [recordings]);
   // 고른 태그가 모든 녹음에서 사라졌으면 전체로 돌아간다
   const active = filter && recordings.some((r) => matchesTag(r.tags, filter)) ? filter : null;
@@ -76,7 +78,7 @@ export function List({
                       <StatusChip item={r} previewing={previewing === r.id} />
                       {r.duration != null && <span>{formatTime(r.duration)}</span>}
                       <span>{startedAt(r).toLocaleDateString("ko-KR", { month: "short", day: "numeric" })}</span>
-                      {!r.audioAvailable && r.status !== "recording" && r.status !== "finishing" && <span className="muted">클라우드</span>}
+                      {!r.audioAvailable && r.status !== "recording" && r.status !== "finishing" && <CloudLabel progress={downloads.get(r.id)} />}
                     </span>
                     {!!r.tags?.length && <span className="row-tags">{r.tags.join(", ")}</span>}
                   </button>
@@ -160,4 +162,11 @@ function StatusChip({ item, previewing }: { item: RecordingItem; previewing: boo
   if (previewing) return <span className="chip">iPhone 전사 중</span>;
   if (item.hasPreview) return <span className="chip">미리 전사</span>;
   return <span className="chip">전사 전</span>;
+}
+
+/** 오디오가 클라우드에만 있으면 "클라우드", 받고 있으면 받은 비율 */
+function CloudLabel({ progress }: { progress?: AudioProgress }) {
+  if (!progress || progress.phase === "failed") return <span className="muted">클라우드</span>;
+  const ratio = downloadRatio(progress);
+  return <span className="downloading-label">받는 중{ratio != null && ` ${Math.round(ratio * 100)}%`}</span>;
 }

@@ -1,7 +1,10 @@
 //! iPhone 동기화 연결. 규칙은 crates/sori-sync에 있고, 여기는 iCloud Drive 폴더를 여는 일과 주기 실행만 한다.
 //! @see docs/sync.md, docs/mobile.md
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -53,11 +56,17 @@ pub struct Syncer {
     /// true면 사용자가 누른 "지금 동기화"라 모으지 않고 바로 맞춘다
     trigger: Mutex<Option<mpsc::Sender<bool>>>,
     status: Mutex<SyncStatus>,
+    /// 받고 있는 오디오. 화면을 나갔다 들어와도 진행 막대를 이어 그리고, 같은 녹음을 두 번 받지 않게 한다
+    downloads: Mutex<HashMap<String, AudioProgress>>,
 }
 
 impl Syncer {
     pub fn new() -> Self {
-        Self { trigger: Mutex::new(None), status: Mutex::new(SyncStatus::default()) }
+        Self { trigger: Mutex::new(None), status: Mutex::new(SyncStatus::default()), downloads: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn downloads(&self) -> Vec<AudioProgress> {
+        self.downloads.lock().unwrap().values().cloned().collect()
     }
 
     pub fn status(&self) -> SyncStatus {
@@ -175,8 +184,8 @@ pub fn set_status(app: &AppHandle, change: impl FnOnce(&mut SyncStatus)) {
     let _ = app.emit("sync-status", status);
 }
 
-/// 설정이 iCloud면 저장해 둔 폴더 권한을 열어 클라우드를 만든다
-fn remote(app: &AppHandle) -> Result<Option<(FolderRemote, String)>> {
+/// 설정이 iCloud면 저장해 둔 폴더 권한을 열어 클라우드를 만든다. 셋째 값은 sori 폴더 경로
+fn remote(app: &AppHandle) -> Result<Option<(FolderRemote, String, PathBuf)>> {
     let state = app.state::<AppState>();
     if load_settings(&state.store).provider != Provider::Icloud {
         return Ok(None);
@@ -204,14 +213,15 @@ fn remote(app: &AppHandle) -> Result<Option<(FolderRemote, String)>> {
     let remote = FolderRemote::new(root.clone()).with_materialize(Box::new(move |p: &Path| {
         native.sori_native().materialize(&p.to_string_lossy()).map_err(|e| eyre!("{e}"))
     }));
-    Ok(Some((remote, format!("iCloud Drive:{}", root.display()))))
+    let key = format!("iCloud Drive:{}", root.display());
+    Ok(Some((remote, key, root)))
 }
 
 fn run_once(app: &AppHandle) {
     let state = app.state::<AppState>();
     let provider = load_settings(&state.store).provider;
     let (remote, key) = match remote(app) {
-        Ok(Some(r)) => r,
+        Ok(Some((remote, key, _))) => (remote, key),
         Ok(None) => {
             set_status(app, |s| *s = SyncStatus { provider, ..Default::default() });
             return;
@@ -258,17 +268,92 @@ fn run_once(app: &AppHandle) {
     }
 }
 
-/// 클라우드에만 있는 오디오를 받는다
+/// 오디오 받기 진행. 화면에 "audio-download" 이벤트로 보낸다
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioProgress {
+    pub id: String,
+    /// icloud: iCloud가 이 iPhone으로 내려받는 중, copy: 앱 폴더로 옮기는 중, done, failed
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+fn report_audio(app: &AppHandle, progress: AudioProgress) {
+    let state = app.state::<AppState>();
+    let mut downloads = state.syncer.downloads.lock().unwrap();
+    if matches!(progress.phase, "done" | "failed") {
+        downloads.remove(&progress.id);
+    } else {
+        downloads.insert(progress.id.clone(), progress.clone());
+    }
+    drop(downloads);
+    let _ = app.emit("audio-download", progress);
+}
+
+/// 클라우드에만 있는 오디오를 받는다. 같은 녹음을 이미 받고 있으면 그 진행을 이벤트로 지켜보면 되므로 바로 돌아간다.
+/// 끝나면 "recording-changed"를 보내 상세 화면이 다시 읽게 한다. @see docs/mobile.md
 pub fn fetch_audio(app: &AppHandle, id: &str) -> Result<()> {
-    let (remote, _) = remote(app)?.ok_or_else(|| eyre!("동기화가 꺼져 있어 오디오를 받을 수 없습니다"))?;
+    uuid::Uuid::parse_str(id).map_err(|_| eyre!("잘못된 녹음 id입니다: {id}"))?;
+    {
+        let state = app.state::<AppState>();
+        let mut downloads = state.syncer.downloads.lock().unwrap();
+        if downloads.contains_key(id) {
+            return Ok(());
+        }
+        let start = AudioProgress { id: id.to_string(), phase: "icloud", done: 0, total: 0, error: None };
+        downloads.insert(id.to_string(), start);
+    }
+    let result = fetch_audio_inner(app, id);
+    let failed = result.as_ref().err().map(|e| format!("{e:#}"));
+    let phase = if failed.is_some() { "failed" } else { "done" };
+    report_audio(app, AudioProgress { id: id.to_string(), phase, done: 0, total: 0, error: failed });
+    if result.is_ok() {
+        let _ = app.emit("recording-changed", json!({ "id": id }));
+    }
+    result
+}
+
+fn fetch_audio_inner(app: &AppHandle, id: &str) -> Result<()> {
+    let (remote, _, root) = remote(app)?.ok_or_else(|| eyre!("동기화가 꺼져 있어 오디오를 받을 수 없습니다"))?;
+    let name = sori_sync::remote_audio_name(&remote, id)?.ok_or_else(|| eyre!("클라우드에 이 녹음의 오디오가 아직 없습니다"))?;
+    let source = root.join("recordings").join(id).join(&name);
+    materialize_with_progress(app, id, &source)?;
+
     let local = MobileLocal::new(app);
     let event_app = app.clone();
     let event_id = id.to_string();
     let progress = move |done: u64, total: u64| {
-        let _ = event_app.emit("audio-download", json!({ "id": event_id, "done": done, "total": total }));
+        report_audio(&event_app, AudioProgress { id: event_id.clone(), phase: "copy", done, total, error: None });
     };
+    // 위에서 iCloud 파일을 받았으므로 엔진 안의 받기는 바로 끝나고 복사만 한다
     sori_sync::download_audio(&local, &remote, id, &progress)?;
     Ok(())
+}
+
+/// iCloud가 파일을 받는 동안(NSFileCoordinator가 기다리는 동안) 디스크에 내려온 양을 0.5초마다 알린다.
+/// 받지 않은 파일은 크기만 있고 할당된 블록이 0이라, 블록 수로 받은 양을 어림한다. iOS가 다른 곳에 받아 두었다가
+/// 한 번에 바꾸면 끝날 때까지 0으로 남는데, 화면은 이때 받은 양 없이 움직이는 막대를 그린다
+fn materialize_with_progress(app: &AppHandle, id: &str, source: &Path) -> Result<()> {
+    let total = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
+    let downloaded = || std::fs::metadata(source).map(|m| (m.blocks() * 512).min(total)).unwrap_or(0);
+    let report = |done: u64| report_audio(app, AudioProgress { id: id.to_string(), phase: "icloud", done, total, error: None });
+    report(downloaded());
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if !finished.load(Ordering::Relaxed) {
+                    report(downloaded());
+                }
+            }
+        });
+        let result = app.sori_native().materialize(&source.to_string_lossy()).map_err(|e| eyre!("iCloud에서 오디오를 받지 못했습니다: {e}"));
+        finished.store(true, Ordering::Relaxed);
+        result
+    })
 }
 
 pub fn device_id(store: &Store) -> String {

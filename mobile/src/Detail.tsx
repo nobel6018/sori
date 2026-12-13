@@ -1,12 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { formatBytes, formatTime, startedAt } from "../../src/api";
-import { Block, findActive, toBlocks } from "../../src/markdown";
+import { Block, toBlocks } from "../../src/markdown";
 import { TagEditor } from "../../src/components/TagEditor";
 import { mapUrl } from "../../src/tags";
 import { api, Recording, RecordingDetail } from "./api";
+import { downloadRatio, useAudioDownloads } from "./useAudioDownloads";
 
 type Tab = "transcript" | "summary" | "notes";
 
@@ -171,54 +172,106 @@ function Title({ meta, onError }: { meta: Recording; onError: (e: string) => voi
   );
 }
 
+/**
+ * iCloud에만 있는 오디오를 받는다. iCloud 단계는 몇 분 걸리기도 해서 막대로 진행을 보여 준다.
+ * 받기는 백엔드에서 이어지므로 화면을 나갔다 와도 같은 막대가 다시 보인다. @see docs/mobile.md
+ */
 function AudioDownload({ id, onDone }: { id: string; onDone: () => void }) {
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const downloads = useAudioDownloads();
+  const progress = downloads.get(id);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const sub = api.onAudioDownload((p) => p.id === id && setProgress({ done: p.done, total: p.total }));
-    return () => {
-      sub.then((f) => f());
-    };
-  }, [id]);
 
   const start = async () => {
     setError(null);
-    setProgress({ done: 0, total: 0 });
+    setStarting(true);
     try {
       await api.downloadAudio(id);
       onDone();
     } catch (e) {
       setError(String(e));
-      setProgress(null);
+    } finally {
+      setStarting(false);
     }
   };
 
+  const failure = error ?? (progress?.phase === "failed" ? progress.error : null);
+  const running = progress && progress.phase !== "failed" ? progress : starting && !error ? null : undefined;
+  if (running === undefined) {
+    return (
+      <div className="audio-download">
+        <span className="muted">오디오가 iCloud에만 있습니다</span>
+        <button onClick={start}>{failure ? "다시 받기" : "오디오 받기"}</button>
+        {failure && <span className="error">{failure}</span>}
+      </div>
+    );
+  }
+
+  // 누른 직후 첫 진행 이벤트가 오기 전에는 받은 양도 크기도 모른다
+  const ratio = running ? downloadRatio(running) : null;
+  const total = running?.total ?? 0;
+  const amount =
+    ratio != null ? `${formatBytes(running!.done)} / ${formatBytes(total)} (${Math.round(ratio * 100)}%)` : total > 0 ? formatBytes(total) : "";
   return (
-    <div className="audio-download">
-      <span className="muted">오디오가 iCloud에만 있습니다</span>
-      {progress ? (
-        <span>
-          받는 중 {formatBytes(progress.done)}
-          {progress.total > 0 && ` / ${formatBytes(progress.total)}`}
-        </span>
-      ) : (
-        <button onClick={start}>오디오 받기</button>
-      )}
-      {error && <span className="error">{error}</span>}
+    <div
+      className="audio-download downloading"
+      role="progressbar"
+      aria-label="오디오 받기"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={ratio != null ? Math.round(ratio * 100) : undefined}
+    >
+      <div className="download-label">
+        <span>{running?.phase === "copy" ? "iPhone에 저장하는 중" : "iCloud에서 받는 중"}</span>
+        <span className="muted">{amount}</span>
+      </div>
+      <div className={`download-track ${ratio == null ? "indeterminate" : ""}`}>
+        <div className="download-fill" style={ratio != null ? { width: `${ratio * 100}%` } : undefined} />
+      </div>
     </div>
   );
 }
 
 const FOLLOW_KEY = "sori.follow";
 
+/** 재생 위치: 블록 번호와 그 안의 발화 번호. 없으면 -1 */
+interface Spot {
+  block: number;
+  utterance: number;
+}
+const NOWHERE: Spot = { block: -1, utterance: -1 };
+
 /**
- * 재생 중 말하는 블록을 칠하고, 화면 밖으로 나가면 따라 내려간다(데스크톱 자동 스크롤과 같은 설정 이름).
+ * 지금 말하는 발화. 발화 사이 쉬는 동안에도 방금 시작한 발화를 그대로 가리켜 밑줄이 깜박이지 않게 한다.
+ * 블록과 발화는 시간순이라 이진 탐색한다
+ */
+function locate(blocks: Block[], time: number): Spot {
+  const last = <T extends { start: number }>(items: T[]) => {
+    let lo = 0;
+    let hi = items.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (items[mid].start <= time) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  };
+  const block = last(blocks);
+  if (block < 0) return NOWHERE;
+  return { block, utterance: last(blocks[block].utterances) };
+}
+
+/**
+ * 재생 중 말하는 발화를 칠하고, 그 발화가 화면 밖으로 나가면 따라 내려간다(데스크톱 자동 스크롤과 같은 설정 이름).
+ * 블록 단위로 따라가면 발표처럼 한 사람이 오래 말한 녹음은 블록 하나가 화면보다 길어 지금 문장을 놓친다.
  * 손으로 스크롤하면 그동안은 따라가지 않고 "지금 위치로" 버튼을 띄운다. 터치 화면에서는 따라가기가
  * 몇 초마다 손가락과 싸우기 때문이다. @see docs/mobile.md
  */
 function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
-  const [active, setActive] = useState(-1);
+  const [spot, setSpot] = useState<Spot>(NOWHERE);
   const [playing, setPlaying] = useState(false);
   const [follow, setFollow] = useState(() => {
     try {
@@ -232,8 +285,11 @@ function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
 
   useEffect(() => {
     if (!audio) return;
-    // timeupdate는 초에 4번쯤 오지만 블록이 바뀔 때만 다시 그린다
-    const update = () => setActive(findActive(blocks, audio.currentTime));
+    // timeupdate는 초에 4번쯤 오지만 발화가 바뀔 때만 다시 그린다
+    const update = () => {
+      const next = locate(blocks, audio.currentTime);
+      setSpot((prev) => (prev.block === next.block && prev.utterance === next.utterance ? prev : next));
+    };
     const play = () => setPlaying(true);
     const stop = () => setPlaying(false);
     update();
@@ -262,27 +318,31 @@ function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
     return () => window.removeEventListener("touchmove", leave);
   }, [follow, playing]);
 
-  const scrollToActive = useCallback(
+  const scrollToSpot = useCallback(
     (always: boolean) => {
-      const el = refs.current[active];
-      if (!el) return;
-      // 위에 붙어 있는 막대와 탭 아래부터가 보이는 곳이다
+      const block = refs.current[spot.block];
+      if (!block) return;
+      // 블록 첫 발화면 화자 이름까지 보이게 블록 머리부터 맞춘다
+      const target = spot.utterance > 0 ? block.querySelector<HTMLElement>(`[data-u="${spot.utterance}"]`) ?? block : block;
+      // 위에 붙어 있는 막대와 탭 아래부터, "지금 위치로" 버튼이 뜨는 아래 띠 위까지가 보이는 곳이다
       const tabs = document.querySelector<HTMLElement>(".tabs");
       const top = tabs?.getBoundingClientRect().bottom ?? 0;
-      const box = el.getBoundingClientRect();
-      if (always || box.top < top || box.bottom > window.innerHeight) {
-        // 블록 시작을 탭 바로 아래에 둔다. 다음 블록들이 아래에 보여 스크롤이 덜 잦다.
+      const bottom = window.innerHeight - 80;
+      const box = target.getBoundingClientRect();
+      if (always || box.top < top || box.bottom > bottom) {
+        // 지금 문장을 보이는 곳 위에서 1/4쯤에 둔다. 앞 문장이 조금 남아 흐름이 이어지고, 뒤 문장이 아래에 보여 스크롤이 덜 잦다.
         // 맨 위에서 내려가면 탭이 스크롤 도중에 위로 붙으므로, 지금 위치가 아니라 붙었을 때 위치로 잰다
         const stuck = tabs ? parseFloat(getComputedStyle(tabs).top) + tabs.offsetHeight : 0;
-        window.scrollBy({ top: box.top - stuck - 8, behavior: "smooth" });
+        const lead = target === block ? 8 : Math.round((bottom - stuck) / 4);
+        window.scrollBy({ top: box.top - stuck - lead, behavior: "smooth" });
       }
     },
-    [active],
+    [spot],
   );
 
   useEffect(() => {
-    if (following && active >= 0) scrollToActive(false);
-  }, [following, active, scrollToActive]);
+    if (following && spot.block >= 0) scrollToSpot(false);
+  }, [following, spot, scrollToSpot]);
 
   const toggleFollow = () => {
     const next = !follow;
@@ -297,10 +357,10 @@ function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
 
   const resume = () => {
     setDetached(false);
-    scrollToActive(true);
+    scrollToSpot(true);
   };
 
-  return { active, refs, follow, toggleFollow, showResume: follow && playing && detached && active >= 0, resume };
+  return { spot, refs, follow, toggleFollow, showResume: follow && playing && detached && spot.block >= 0, resume };
 }
 
 function TranscriptView({
@@ -315,7 +375,7 @@ function TranscriptView({
   onReload: () => void;
 }) {
   const blocks = useMemo(() => toBlocks(detail.transcript?.utterances ?? []), [detail.transcript]);
-  const { active, refs, follow, toggleFollow, showResume, resume } = usePlaybackFollow(audio, blocks);
+  const { spot, refs, follow, toggleFollow, showResume, resume } = usePlaybackFollow(audio, blocks);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!detail.transcript) {
@@ -359,7 +419,7 @@ function TranscriptView({
           key={`${b.start}-${b.speaker}`}
           block={b}
           name={speakerName(detail.meta, b.speaker)}
-          active={i === active}
+          now={i === spot.block ? spot.utterance : -1}
           onSeek={onSeek}
           blockRef={(el) => {
             refs.current[i] = el;
@@ -375,35 +435,45 @@ function TranscriptView({
   );
 }
 
-/** 재생 중 블록이 바뀔 때 바뀐 두 블록만 다시 그린다. 1시간 회의면 블록이 수백 개다 */
+/** 재생 중 발화가 바뀔 때 그 발화가 든 블록만 다시 그린다. 1시간 회의면 블록이 수백 개다 */
 const BlockView = memo(
   function BlockView({
     block,
     name,
-    active,
+    now,
     onSeek,
     blockRef,
   }: {
     block: Block;
     name: string;
-    active: boolean;
+    /** 이 블록에서 지금 말하는 발화 번호. 다른 블록이면 -1 */
+    now: number;
     onSeek: (t: number) => void;
     blockRef: (el: HTMLElement | null) => void;
   }) {
     return (
-      <section ref={blockRef} className={`block ${active ? "active" : ""}`}>
+      <section ref={blockRef} className="block">
         <button className="block-head" onClick={() => onSeek(block.start)}>
           <span className="speaker" style={{ color: `var(--spk-${block.speaker % 8})` }}>
             {name}
           </span>
           <span className="muted">{formatTime(block.start)}</span>
         </button>
-        <p>{block.utterances.map((u) => u.text.trim()).join(" ")}</p>
+        <p>
+          {block.utterances.map((u, i) => (
+            <Fragment key={i}>
+              {i > 0 && " "}
+              <span data-u={i} className={i === now ? "now" : undefined}>
+                {u.text.trim()}
+              </span>
+            </Fragment>
+          ))}
+        </p>
       </section>
     );
   },
   // blockRef, onSeek은 그릴 때마다 새로 만들어지지만 하는 일은 같으므로 비교하지 않는다
-  (a, b) => a.block === b.block && a.name === b.name && a.active === b.active,
+  (a, b) => a.block === b.block && a.name === b.name && a.now === b.now,
 );
 
 function SummaryView({ detail }: { detail: RecordingDetail }) {

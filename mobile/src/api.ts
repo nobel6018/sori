@@ -38,6 +38,16 @@ export interface Preferences {
   inAppLiveActivity: boolean;
 }
 
+/** 오디오 받기 진행(src-tauri/src/sync.rs AudioProgress) */
+export interface AudioProgress {
+  id: string;
+  /** icloud: iCloud가 이 iPhone으로 내려받는 중, copy: 앱 폴더로 옮기는 중 */
+  phase: "icloud" | "copy" | "done" | "failed";
+  done: number;
+  total: number;
+  error: string | null;
+}
+
 export type SyncProvider = "local" | "icloud";
 
 export interface SyncStatus {
@@ -78,8 +88,8 @@ export const api = {
   /** 녹음이 시작되거나 멈췄다. 화면 밖(동작 버튼, 단축어, Live Activity 멈춤 버튼)에서 바뀐 것도 온다 */
   onRecorderChanged: (h: () => void) => listen("recorder-changed", () => h()),
   onRecordingChanged: (h: (id: string) => void) => listen<{ id: string }>("recording-changed", (e) => h(e.payload.id)),
-  onAudioDownload: (h: (p: { id: string; done: number; total: number }) => void) =>
-    listen<{ id: string; done: number; total: number }>("audio-download", (e) => h(e.payload)),
+  audioDownloads: () => invoke<AudioProgress[]>("audio_downloads"),
+  onAudioDownload: (h: (p: AudioProgress) => void) => listen<AudioProgress>("audio-download", (e) => h(e.payload)),
 };
 
 export function syncLabel(s: SyncStatus): string {

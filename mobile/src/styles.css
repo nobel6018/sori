@@ -469,6 +469,53 @@ button.note-time {
   margin-bottom: 8px;
   font-size: 14px;
 }
+.audio-download.downloading {
+  display: block;
+  border-style: solid;
+}
+.download-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.download-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.download-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.4s ease-out;
+}
+/* 받은 양을 모를 때(iCloud가 다 받은 뒤 한 번에 바꾸는 경우) 멈추지 않았다는 것만 보여 준다 */
+.download-track.indeterminate .download-fill {
+  position: absolute;
+  width: 35%;
+  animation: download-slide 1.3s ease-in-out infinite;
+}
+@keyframes download-slide {
+  from {
+    left: -35%;
+  }
+  to {
+    left: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-track.indeterminate .download-fill {
+    animation-duration: 3s;
+  }
+}
+.downloading-label {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
 .tabs {
   position: sticky;
   top: calc(env(safe-area-inset-top) + 59px);
@@ -496,11 +543,14 @@ button.note-time {
 .transcript .block {
   margin: 14px 0;
 }
-/* 지금 재생 중인 블록. 그림자로 칠해 둘레가 늘어나도 줄이 밀리지 않는다 */
-.transcript .block.active {
+/* 지금 말하는 발화만 형광펜처럼 칠한다. 블록 전체를 칠하면 한 사람이 오래 말한 녹음은 화면 전체가 칠해진다.
+   패딩 대신 그림자로 넓혀 줄이 밀리지 않고, 줄이 바뀌어도 줄마다 칠한다 */
+.transcript .now {
   background: var(--accent-soft);
-  box-shadow: 0 0 0 8px var(--accent-soft);
-  border-radius: 2px;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .follow-toggle {
   display: block;
