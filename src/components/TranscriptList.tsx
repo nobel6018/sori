@@ -1,7 +1,7 @@
-import { Fragment, memo, useEffect, useMemo, useRef } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { formatTime, Note, Recording, speakerName } from "../api";
-import { Block, findActive, findSpot } from "../markdown";
+import { Block, findActive, findSpot, selectingText } from "../markdown";
 
 /** 손으로 스크롤한 뒤 이 시간 동안은 따라가지 않는다. 앞 내용을 다시 읽는 중에 끌려가지 않게 한다 */
 const MANUAL_PAUSE_MS = 8000;
@@ -64,6 +64,15 @@ export function TranscriptList({ blocks, recording, currentTime, follow, scrollT
     };
   }, []);
 
+  // 문장을 눌러 옮겨 가면 손으로 스크롤해 멈춘 따라가기를 다시 켠다. memo가 깨지지 않게 같은 함수를 넘긴다
+  const seekFromText = useCallback(
+    (time: number) => {
+      manualUntil.current = 0;
+      onSeek(time);
+    },
+    [onSeek],
+  );
+
   // 재생 중 말하는 발화가 화면 밖으로 나가면 따라간다. 화면 안이면 움직이지 않는다.
   // 블록 단위로 따라가면 발표처럼 한 사람이 오래 말한 녹음은 블록이 화면보다 길어 지금 문장을 놓친다
   useEffect(() => {
@@ -119,7 +128,7 @@ export function TranscriptList({ blocks, recording, currentTime, follow, scrollT
               // 지금 블록만 발화 번호를 받아, 나머지 블록은 다시 그리지 않는다
               now={item.index === spot.block ? spot.utterance : -1}
               notes={notesByBlock.get(item.index)}
-              onSeek={onSeek}
+              onSeek={seekFromText}
             />
           </div>
         ))}
@@ -159,7 +168,7 @@ const BlockView = memo(function BlockView({
         {block.utterances.map((u, i) => (
           <Fragment key={i}>
             {i > 0 && " "}
-            <span data-u={i} className={i === now ? "now" : undefined} onDoubleClick={() => onSeek(u.start)}>
+            <span data-u={i} className={i === now ? "now" : undefined} onClick={() => selectingText() || onSeek(u.start)}>
               {u.text.trim()}
             </span>
           </Fragment>

@@ -20,6 +20,12 @@ export function findActive(blocks: Block[], time: number): number {
   return -1;
 }
 
+/** 글자를 드래그해 고른 직후의 클릭이면 true. 문장을 눌러 재생하는 곳에서 선택을 재생으로 보지 않으려고 쓴다 */
+export function selectingText(): boolean {
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed;
+}
+
 /** 재생 위치: 블록 번호와 그 안의 발화 번호. 없으면 -1 */
 export interface Spot {
   block: number;
