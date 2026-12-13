@@ -2,12 +2,12 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import { convertFileSrc } from "@tauri-apps/api/core";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { formatBytes, formatTime, startedAt } from "../../src/api";
-import { Block, toBlocks } from "../../src/markdown";
+import { formatTime, startedAt } from "../../src/api";
+import { Block, findSpot, Spot, toBlocks } from "../../src/markdown";
 import { TagEditor } from "../../src/components/TagEditor";
 import { mapUrl } from "../../src/tags";
 import { api, Recording, RecordingDetail } from "./api";
-import { downloadRatio, useAudioDownloads } from "./useAudioDownloads";
+import { AudioDownload } from "../../src/components/AudioDownload";
 
 type Tab = "transcript" | "summary" | "notes";
 
@@ -117,7 +117,7 @@ export function Detail({ id, allTags, onBack }: { id: string; allTags: [string, 
             {meta.finishError && ` 저장하지 못했지만 녹음은 이 iPhone에 남아 있고, 앱을 다시 열면 다시 저장합니다. (${meta.finishError})`}
           </p>
         ) : (
-          <AudioDownload id={id} onDone={load} />
+          <AudioDownload id={id} device="iPhone" onDone={load} />
         )}
 
         <nav className="tabs" role="tablist">
@@ -172,97 +172,9 @@ function Title({ meta, onError }: { meta: Recording; onError: (e: string) => voi
   );
 }
 
-/**
- * iCloud에만 있는 오디오를 받는다. iCloud 단계는 몇 분 걸리기도 해서 막대로 진행을 보여 준다.
- * 받기는 백엔드에서 이어지므로 화면을 나갔다 와도 같은 막대가 다시 보인다. @see docs/mobile.md
- */
-function AudioDownload({ id, onDone }: { id: string; onDone: () => void }) {
-  const downloads = useAudioDownloads();
-  const progress = downloads.get(id);
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const start = async () => {
-    setError(null);
-    setStarting(true);
-    try {
-      await api.downloadAudio(id);
-      onDone();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  const failure = error ?? (progress?.phase === "failed" ? progress.error : null);
-  const running = progress && progress.phase !== "failed" ? progress : starting && !error ? null : undefined;
-  if (running === undefined) {
-    return (
-      <div className="audio-download">
-        <span className="muted">오디오가 iCloud에만 있습니다</span>
-        <button onClick={start}>{failure ? "다시 받기" : "오디오 받기"}</button>
-        {failure && <span className="error">{failure}</span>}
-      </div>
-    );
-  }
-
-  // 누른 직후 첫 진행 이벤트가 오기 전에는 받은 양도 크기도 모른다
-  const ratio = running ? downloadRatio(running) : null;
-  const total = running?.total ?? 0;
-  const amount =
-    ratio != null ? `${formatBytes(running!.done)} / ${formatBytes(total)} (${Math.round(ratio * 100)}%)` : total > 0 ? formatBytes(total) : "";
-  return (
-    <div
-      className="audio-download downloading"
-      role="progressbar"
-      aria-label="오디오 받기"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={ratio != null ? Math.round(ratio * 100) : undefined}
-    >
-      <div className="download-label">
-        <span>{running?.phase === "copy" ? "iPhone에 저장하는 중" : "iCloud에서 받는 중"}</span>
-        <span className="muted">{amount}</span>
-      </div>
-      <div className={`download-track ${ratio == null ? "indeterminate" : ""}`}>
-        <div className="download-fill" style={ratio != null ? { width: `${ratio * 100}%` } : undefined} />
-      </div>
-    </div>
-  );
-}
-
 const FOLLOW_KEY = "sori.follow";
 
-/** 재생 위치: 블록 번호와 그 안의 발화 번호. 없으면 -1 */
-interface Spot {
-  block: number;
-  utterance: number;
-}
 const NOWHERE: Spot = { block: -1, utterance: -1 };
-
-/**
- * 지금 말하는 발화. 발화 사이 쉬는 동안에도 방금 시작한 발화를 그대로 가리켜 밑줄이 깜박이지 않게 한다.
- * 블록과 발화는 시간순이라 이진 탐색한다
- */
-function locate(blocks: Block[], time: number): Spot {
-  const last = <T extends { start: number }>(items: T[]) => {
-    let lo = 0;
-    let hi = items.length - 1;
-    let found = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (items[mid].start <= time) {
-        found = mid;
-        lo = mid + 1;
-      } else hi = mid - 1;
-    }
-    return found;
-  };
-  const block = last(blocks);
-  if (block < 0) return NOWHERE;
-  return { block, utterance: last(blocks[block].utterances) };
-}
 
 /**
  * 재생 중 말하는 발화를 칠하고, 그 발화가 화면 밖으로 나가면 따라 내려간다(데스크톱 자동 스크롤과 같은 설정 이름).
@@ -287,7 +199,7 @@ function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
     if (!audio) return;
     // timeupdate는 초에 4번쯤 오지만 발화가 바뀔 때만 다시 그린다
     const update = () => {
-      const next = locate(blocks, audio.currentTime);
+      const next = findSpot(blocks, audio.currentTime);
       setSpot((prev) => (prev.block === next.block && prev.utterance === next.utterance ? prev : next));
     };
     const play = () => setPlaying(true);

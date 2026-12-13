@@ -360,12 +360,9 @@ export const api = {
   appVersion: () => getVersion(),
   /** macOS가 아니면 null */
   defaultSyncFolder: (provider: SyncProvider) => invoke<string | null>("default_sync_folder", { provider }),
-  downloadAudio: (id: string) => invoke<void>("download_audio", { id }),
   onSyncStatus: (handler: (s: SyncStatus) => void) => listen<SyncStatus>("sync-status", (e) => handler(e.payload)),
   /** 다른 기기에서 녹음이 오거나 지워졌다 */
   onRecordingsSynced: (handler: () => void) => listen("recordings-synced", () => handler()),
-  onAudioDownload: (handler: (p: { id: string; done: number; total: number }) => void) =>
-    listen<{ id: string; done: number; total: number }>("audio-download", (e) => handler(e.payload)),
   onRecordingChanged: (handler: (id: string) => void) =>
     listen<{ id: string }>("recording-changed", (e) => handler(e.payload.id)),
   nameSpeaker: (id: string, speaker: number, name: string) => invoke<Recording>("name_speaker", { id, speaker, name }),

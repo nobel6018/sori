@@ -1,7 +1,10 @@
-import { memo, useEffect, useMemo, useRef } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { formatTime, Note, Recording, speakerName } from "../api";
-import { Block, findActive } from "../markdown";
+import { Block, findActive, findSpot } from "../markdown";
+
+/** 손으로 스크롤한 뒤 이 시간 동안은 따라가지 않는다. 앞 내용을 다시 읽는 중에 끌려가지 않게 한다 */
+const MANUAL_PAUSE_MS = 8000;
 
 interface Props {
   blocks: Block[];
@@ -41,12 +44,52 @@ export function TranscriptList({ blocks, recording, currentTime, follow, scrollT
     overscan: 6,
   });
 
-  const active = findActive(blocks, currentTime);
+  const spot = findSpot(blocks, currentTime);
+  const manualUntil = useRef(0);
 
-  // 재생 중 말하는 블록이 화면 밖으로 나가면 따라간다. 화면 안이면 움직이지 않는다
+  // 휠, 트랙패드, 키보드로 직접 스크롤하면 잠시 따라가지 않는다. 코드로 하는 스크롤은 이 이벤트를 내지 않는다
   useEffect(() => {
-    if (follow && active >= 0) virtualizer.scrollToIndex(active, { align: "auto" });
-  }, [active, follow, virtualizer]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const pause = () => {
+      manualUntil.current = Date.now() + MANUAL_PAUSE_MS;
+    };
+    el.addEventListener("wheel", pause, { passive: true });
+    el.addEventListener("touchmove", pause, { passive: true });
+    el.addEventListener("keydown", pause);
+    return () => {
+      el.removeEventListener("wheel", pause);
+      el.removeEventListener("touchmove", pause);
+      el.removeEventListener("keydown", pause);
+    };
+  }, []);
+
+  // 재생 중 말하는 발화가 화면 밖으로 나가면 따라간다. 화면 안이면 움직이지 않는다.
+  // 블록 단위로 따라가면 발표처럼 한 사람이 오래 말한 녹음은 블록이 화면보다 길어 지금 문장을 놓친다
+  useEffect(() => {
+    if (!follow || spot.block < 0) return;
+    let frame = 0;
+    const align = (retry: boolean) => {
+      const el = scrollRef.current;
+      if (!el || Date.now() < manualUntil.current) return;
+      const row = el.querySelector<HTMLElement>(`[data-index="${spot.block}"]`);
+      const span = row?.querySelector<HTMLElement>(`[data-u="${spot.utterance}"]`);
+      if (!row || !span) {
+        // 화면 밖이라 아직 그리지 않은 블록이다. 먼저 블록으로 옮긴 뒤 그려지면 다시 맞춘다
+        virtualizer.scrollToIndex(spot.block, { align: "start" });
+        if (retry) frame = requestAnimationFrame(() => (frame = requestAnimationFrame(() => align(false))));
+        return;
+      }
+      const view = el.getBoundingClientRect();
+      const box = span.getBoundingClientRect();
+      if (box.top >= view.top && box.bottom <= view.bottom - 24) return;
+      // 블록 첫 발화면 화자 이름부터 보이게, 아니면 지금 문장을 위에서 1/4쯤에 둔다
+      const top = spot.utterance === 0 ? row.getBoundingClientRect().top - view.top - 8 : box.top - view.top - view.height / 4;
+      el.scrollTo({ top: el.scrollTop + top, behavior: "smooth" });
+    };
+    align(true);
+    return () => cancelAnimationFrame(frame);
+  }, [spot.block, spot.utterance, follow, virtualizer]);
 
   useEffect(() => {
     if (!scrollTarget) return;
@@ -73,8 +116,8 @@ export function TranscriptList({ blocks, recording, currentTime, follow, scrollT
             <BlockView
               block={blocks[item.index]}
               name={speakerName(recording, blocks[item.index].speaker)}
-              // 지금 블록만 재생 위치를 받아, 나머지 블록은 다시 그리지 않는다
-              currentTime={item.index === active ? currentTime : -1}
+              // 지금 블록만 발화 번호를 받아, 나머지 블록은 다시 그리지 않는다
+              now={item.index === spot.block ? spot.utterance : -1}
               notes={notesByBlock.get(item.index)}
               onSeek={onSeek}
             />
@@ -88,19 +131,19 @@ export function TranscriptList({ blocks, recording, currentTime, follow, scrollT
 const BlockView = memo(function BlockView({
   block,
   name,
-  currentTime,
+  now,
   notes,
   onSeek,
 }: {
   block: Block;
   name: string;
-  currentTime: number;
+  /** 이 블록에서 지금 말하는 발화 번호. 다른 블록이면 -1 */
+  now: number;
   notes?: Note[];
   onSeek: (time: number) => void;
 }) {
-  const active = currentTime >= 0;
   return (
-    <article className={`block ${active ? "active" : ""}`}>
+    <article className="block">
       <div className="block-head">
         <span className={`speaker-name spk-${block.speaker % 8}`}>{name}</span>
         <button className="time" onClick={() => onSeek(block.start)}>
@@ -114,13 +157,12 @@ const BlockView = memo(function BlockView({
       </div>
       <p className="block-text">
         {block.utterances.map((u, i) => (
-          <span
-            key={i}
-            className={active && currentTime >= u.start && currentTime < u.end ? "now" : ""}
-            onDoubleClick={() => onSeek(u.start)}
-          >
-            {u.text}{" "}
-          </span>
+          <Fragment key={i}>
+            {i > 0 && " "}
+            <span data-u={i} className={i === now ? "now" : undefined} onDoubleClick={() => onSeek(u.start)}>
+              {u.text.trim()}
+            </span>
+          </Fragment>
         ))}
       </p>
     </article>

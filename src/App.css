@@ -430,9 +430,6 @@ body.col-resizing {
   padding: 8px 10px;
   border-radius: 8px;
 }
-.block.active {
-  background: var(--active);
-}
 .block-head {
   display: flex;
   align-items: baseline;
@@ -459,10 +456,14 @@ body.col-resizing {
   font-size: 15px;
   line-height: 1.7;
 }
+/* 지금 말하는 발화만 형광펜처럼 칠한다(iPhone과 같다). 블록 전체를 칠하면 한 사람이 오래 말한 녹음은 화면 전체가 칠해진다.
+   패딩 대신 그림자로 넓혀 줄이 밀리지 않고, 줄이 바뀌어도 줄마다 칠한다 */
 .block-text .now {
-  text-decoration: underline;
-  text-decoration-color: var(--accent);
-  text-underline-offset: 3px;
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .spk-0 { color: var(--spk-0); }
@@ -1416,6 +1417,50 @@ kbd {
   border: 1px dashed var(--border);
   border-radius: 10px;
   font-size: 13px;
+}
+/* 받는 중: 막대 (src/components/AudioDownload.tsx, iPhone은 mobile/src/styles.css) */
+.audio-download.downloading {
+  display: block;
+  border-style: solid;
+}
+.download-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.download-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.download-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.4s ease-out;
+}
+/* 받은 양을 모를 때(iCloud가 다 받은 뒤 한 번에 바꾸는 경우) 멈추지 않았다는 것만 보여 준다 */
+.download-track.indeterminate .download-fill {
+  position: absolute;
+  width: 35%;
+  animation: download-slide 1.3s ease-in-out infinite;
+}
+@keyframes download-slide {
+  from {
+    left: -35%;
+  }
+  to {
+    left: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-track.indeterminate .download-fill {
+    animation-duration: 3s;
+  }
 }
 
 /* 태그 모아 보기와 녹음한 곳 (docs/organize.md) */

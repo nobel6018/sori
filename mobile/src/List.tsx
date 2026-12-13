@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 import { formatTime, startedAt } from "../../src/api";
 import { buildTagTree, matchesTag, TagNode, UNTAGGED } from "../../src/tags";
-import { AudioProgress, RecordingItem, SyncStatus, syncLabel } from "./api";
+import { AudioProgress, downloadRatio, useAudioDownloads } from "../../src/audioDownload";
+import { RecordingItem, SyncStatus, syncLabel } from "./api";
 import { PullToRefresh } from "./PullToRefresh";
-import { downloadRatio, useAudioDownloads } from "./useAudioDownloads";
 
 const FILTER_KEY = "sori.tagFilter";
 

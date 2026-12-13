@@ -94,3 +94,18 @@ iOS iCloud Drive는 한 번 내려받은 파일이 클라우드에서 바뀌어�
 
 0.9.6부터 iPhone은 동기화할 때마다 먼저 폴더를 훑어 최신이 아닌 작은 파일(meta.json, 전사, 요약, 메모)을 받아 옵니다(`SoriNativePlugin.swift` `refreshIcloud`, `mobile/src-tauri/src/sync.rs` `remote`). 오디오는 크므로 건드리지 않고 필요할 때 받습니다. 최대 15초 기다립니다.
 
+
+## 오디오 받기 진행 (0.16.0)
+
+다른 기기에서 온 녹음은 "오디오 받기"를 누르거나 받아 적기를 시작할 때 오디오를 받습니다. 받는 동안 녹음 화면에 진행 막대가 보입니다.
+
+- 진행은 두 단계입니다. "iCloud에서 받는 중"은 iCloud가 파일을 이 기기로 내려받는 단계이고, "이 Mac(iPhone)에 저장하는 중"은 녹음 폴더로 복사하는 단계입니다
+- 0.15.x까지는 복사 단계에서만 진행이 나와서 iCloud 단계 내내 "받는 중 0MB"에 멈춰 보였습니다. 아직 받지 않은 iCloud 파일은 macOS에서는 첫 바이트를 읽을 때, iOS에서는 `NSFileCoordinator`가 파일을 다 받을 때까지 기다리고, 그동안 아무것도 알려 주지 않습니다
+- iCloud 단계는 파일에 할당된 디스크 블록 수를 0.5초마다 읽어 받은 양을 어림합니다. 받지 않은 파일은 크기만 있고 블록은 0입니다. 운영체제가 다른 곳에 받아 두었다가 한 번에 바꾸면 블록이 끝까지 0이라, 이때는 전체 크기와 함께 받은 양 없이 움직이는 막대를 그립니다
+- 진행 상태는 백엔드(`Syncer.downloads`)에 둡니다. 다른 녹음을 보다 돌아와도 막대가 이어지고, 받는 중에 다시 눌러도 두 번 받지 않습니다
+
+| 위치 | 내용 |
+|---|---|
+| `src-tauri/src/sync.rs` `fetch_audio`, `materialize_with_progress` | 데스크톱 받기와 진행 알림 |
+| `mobile/src-tauri/src/sync.rs` `fetch_audio`, `materialize_with_progress` | iPhone 받기와 진행 알림 |
+| `src/audioDownload.ts`, `src/components/AudioDownload.tsx` | 진행 상태 훅과 막대(데스크톱과 iPhone 공용) |

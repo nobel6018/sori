@@ -1368,6 +1368,7 @@ pub fn run() {
             sync_status,
             sync_now,
             download_audio,
+            audio_downloads,
             default_sync_folder,
         ])
         .build(tauri::generate_context!())
@@ -1495,10 +1496,20 @@ fn default_sync_folder(state: State<AppState>, provider: sync::Provider) -> Opti
 /// 다른 기기에서 온 녹음의 오디오를 받는다. 진행은 "audio-download" 이벤트로 알린다
 #[tauri::command]
 async fn download_audio(app: AppHandle, id: String) -> CmdResult<()> {
+    // 이미 받고 있으면 그 진행을 이벤트로 지켜보면 된다. 두 번 받지 않는다
+    if app.state::<AppState>().syncer.is_downloading(&id) {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || sync::fetch_audio(&app, &id).map(|_| ()))
         .await
         .map_err(err)?
         .map_err(|e| format!("{e:#}"))
+}
+
+/// 지금 받고 있는 오디오들. 녹음 화면이 처음 열릴 때 읽는다
+#[tauri::command]
+fn audio_downloads(state: State<AppState>) -> Vec<sync::AudioProgress> {
+    state.syncer.downloads()
 }
 
 #[tauri::command]

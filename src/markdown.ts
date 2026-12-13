@@ -20,6 +20,35 @@ export function findActive(blocks: Block[], time: number): number {
   return -1;
 }
 
+/** 재생 위치: 블록 번호와 그 안의 발화 번호. 없으면 -1 */
+export interface Spot {
+  block: number;
+  utterance: number;
+}
+
+/**
+ * 지금 말하는 발화. 발화 사이 쉬는 동안에도 방금 시작한 발화를 그대로 가리켜 형광펜이 깜박이지 않게 한다.
+ * 데스크톱과 iPhone 전사가 같이 쓴다. 블록과 발화는 시간순이라 이진 탐색한다
+ */
+export function findSpot(blocks: Block[], time: number): Spot {
+  const lastStarted = <T extends { start: number }>(items: T[]) => {
+    let lo = 0;
+    let hi = items.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (items[mid].start <= time) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  };
+  const block = lastStarted(blocks);
+  if (block < 0) return { block: -1, utterance: -1 };
+  return { block, utterance: lastStarted(blocks[block].utterances) };
+}
+
 /** 같은 화자가 이어서 말한 발화를 한 덩어리로 묶는다 */
 export function toBlocks(utterances: Utterance[]): Block[] {
   const blocks: Block[] = [];

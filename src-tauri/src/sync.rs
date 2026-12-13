@@ -1,7 +1,9 @@
 //! 데스크톱 동기화 연결: 설정, 주기 실행, 오디오 압축, 화면 알림.
 //! 동기화 규칙은 crates/sori-sync에 있다. @see docs/sync.md
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -60,11 +62,21 @@ pub struct Syncer {
     /// true면 사용자가 누른 "지금 동기화"라 모으지 않고 바로 맞춘다
     trigger: Mutex<Option<mpsc::Sender<bool>>>,
     status: Mutex<SyncStatus>,
+    /// 받고 있는 오디오. 화면을 나갔다 들어와도 진행 막대를 이어 그린다
+    downloads: Mutex<HashMap<String, AudioProgress>>,
 }
 
 impl Syncer {
     pub fn new() -> Self {
-        Self { trigger: Mutex::new(None), status: Mutex::new(SyncStatus::default()) }
+        Self { trigger: Mutex::new(None), status: Mutex::new(SyncStatus::default()), downloads: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn downloads(&self) -> Vec<AudioProgress> {
+        self.downloads.lock().unwrap().values().cloned().collect()
+    }
+
+    pub fn is_downloading(&self, id: &str) -> bool {
+        self.downloads.lock().unwrap().contains_key(id)
     }
 
     pub fn status(&self) -> SyncStatus {
@@ -250,28 +262,99 @@ fn process_new_arrivals(app: &AppHandle) {
     }
 }
 
-/// 클라우드에서 이 녹음의 오디오를 받는다. 받은 경로를 돌려준다
+/// 오디오 받기 진행. 화면에 "audio-download" 이벤트로 보낸다(iPhone 앱과 같은 형식, src/audioDownload.ts)
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioProgress {
+    pub id: String,
+    /// icloud: iCloud가 이 Mac으로 내려받는 중, copy: 녹음 폴더로 옮기는 중, done, failed
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+fn report_audio(app: &AppHandle, progress: AudioProgress) {
+    let state = app.state::<AppState>();
+    let mut downloads = state.syncer.downloads.lock().unwrap();
+    if matches!(progress.phase, "done" | "failed") {
+        downloads.remove(&progress.id);
+    } else {
+        downloads.insert(progress.id.clone(), progress.clone());
+    }
+    drop(downloads);
+    let _ = app.emit("audio-download", progress);
+}
+
+/// 클라우드에서 이 녹음의 오디오를 받는다. 받은 경로를 돌려준다. @see docs/sync.md
 pub fn fetch_audio(app: &AppHandle, id: &str) -> Result<PathBuf> {
+    uuid::Uuid::parse_str(id).map_err(|_| eyre!("잘못된 녹음 id입니다: {id}"))?;
+    report_audio(app, AudioProgress { id: id.to_string(), phase: "icloud", done: 0, total: 0, error: None });
+    let result = fetch_audio_inner(app, id);
+    let failed = result.as_ref().err().map(|e| format!("{e:#}"));
+    let phase = if failed.is_some() { "failed" } else { "done" };
+    report_audio(app, AudioProgress { id: id.to_string(), phase, done: 0, total: 0, error: failed });
+    if result.is_ok() {
+        let _ = app.emit("recording-changed", crate::RecordingChanged { id: id.to_string() });
+    }
+    result
+}
+
+fn fetch_audio_inner(app: &AppHandle, id: &str) -> Result<PathBuf> {
     let state = app.state::<AppState>();
     let settings = state.store.get_settings(&state.home);
     let (remote, _) = remote_for(&settings.sync, &state.home)?.ok_or_else(|| eyre!("오디오 파일이 없습니다. 동기화가 꺼져 있어 받아 올 수도 없습니다"))?;
+    let name = sori_sync::remote_audio_name(remote.as_ref(), id)?.ok_or_else(|| eyre!("클라우드에 이 녹음의 오디오가 아직 없습니다"))?;
+    if let Some(root) = settings.sync.folder.clone().or_else(|| default_folder(settings.sync.provider, &state.home)) {
+        materialize_with_progress(app, id, &root.join("recordings").join(id).join(&name))?;
+    }
     let local = DesktopLocal::new(app);
     let event_app = app.clone();
     let event_id = id.to_string();
     let progress = move |done: u64, total: u64| {
-        let _ = event_app.emit("audio-download", AudioDownload { id: event_id.clone(), done, total });
+        report_audio(&event_app, AudioProgress { id: event_id.clone(), phase: "copy", done, total, error: None });
     };
-    let path = sori_sync::download_audio(&local, remote.as_ref(), id, &progress)?;
-    let _ = app.emit("recording-changed", crate::RecordingChanged { id: id.to_string() });
-    Ok(path)
+    sori_sync::download_audio(&local, remote.as_ref(), id, &progress)
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioDownload {
-    id: String,
-    done: u64,
-    total: u64,
+/// macOS는 받지 않은 iCloud 파일(dataless)을 처음 읽을 때 파일 전체를 받을 때까지 멈춘다. 복사 진행은 그 뒤에야 오므로,
+/// 첫 바이트를 읽어 받기를 시작하고 그동안 디스크에 할당된 블록 수로 받은 양을 0.5초마다 알린다.
+/// 블록이 끝까지 0이면 화면은 받은 양 없이 움직이는 막대를 그린다. Windows는 블록 수를 읽지 않는다
+fn materialize_with_progress(app: &AppHandle, id: &str, source: &Path) -> Result<()> {
+    let total = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
+    let downloaded = || -> u64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(source).map(|m| (m.blocks() * 512).min(total)).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    };
+    let report = |done: u64| report_audio(app, AudioProgress { id: id.to_string(), phase: "icloud", done, total, error: None });
+    report(downloaded());
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if !finished.load(Ordering::Relaxed) {
+                    report(downloaded());
+                }
+            }
+        });
+        let result = (|| -> Result<()> {
+            use std::io::Read;
+            let mut file = std::fs::File::open(source).wrap_err_with(|| format!("iCloud 오디오를 열지 못했습니다: {}", source.display()))?;
+            let mut byte = [0u8; 1];
+            file.read(&mut byte).wrap_err("iCloud에서 오디오를 받지 못했습니다")?;
+            Ok(())
+        })();
+        finished.store(true, Ordering::Relaxed);
+        result
+    })
 }
 
 /// 이 기기의 고정 id. 처음 부르면 만든다
