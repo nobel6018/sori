@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { formatTime, startedAt } from "../../src/api";
-import { Block, findSpot, Spot, toBlocks } from "../../src/markdown";
+import { Block, findSpot, selectingText, Spot, toBlocks } from "../../src/markdown";
 import { TagEditor } from "../../src/components/TagEditor";
 import { mapUrl } from "../../src/tags";
 import { api, Recording, RecordingDetail } from "./api";
@@ -272,7 +272,10 @@ function usePlaybackFollow(audio: HTMLAudioElement | null, blocks: Block[]) {
     scrollToSpot(true);
   };
 
-  return { spot, refs, follow, toggleFollow, showResume: follow && playing && detached && spot.block >= 0, resume };
+  // 문장을 눌러 옮겨 가면 그 자리부터 다시 따라간다. 누른 문장은 이미 화면에 있어 스크롤하지 않는다
+  const reattach = useCallback(() => setDetached(false), []);
+
+  return { spot, refs, follow, toggleFollow, showResume: follow && playing && detached && spot.block >= 0, resume, reattach };
 }
 
 function TranscriptView({
@@ -287,7 +290,11 @@ function TranscriptView({
   onReload: () => void;
 }) {
   const blocks = useMemo(() => toBlocks(detail.transcript?.utterances ?? []), [detail.transcript]);
-  const { spot, refs, follow, toggleFollow, showResume, resume } = usePlaybackFollow(audio, blocks);
+  const { spot, refs, follow, toggleFollow, showResume, resume, reattach } = usePlaybackFollow(audio, blocks);
+  const seekFromText = (t: number) => {
+    reattach();
+    onSeek(t);
+  };
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!detail.transcript) {
@@ -332,7 +339,7 @@ function TranscriptView({
           block={b}
           name={speakerName(detail.meta, b.speaker)}
           now={i === spot.block ? spot.utterance : -1}
-          onSeek={onSeek}
+          onSeek={seekFromText}
           blockRef={(el) => {
             refs.current[i] = el;
           }}
@@ -347,7 +354,7 @@ function TranscriptView({
   );
 }
 
-/** 재생 중 발화가 바뀔 때 그 발화가 든 블록만 다시 그린다. 1시간 회의면 블록이 수백 개다 */
+/** 재생 중 발화가 바뀔 때 그 발화가 든 블록만 다시 그린다. 1시간 회의면 블록이 수백 개다. 문장을 누르면 그 문장부터 재생한다 */
 const BlockView = memo(
   function BlockView({
     block,
@@ -375,7 +382,7 @@ const BlockView = memo(
           {block.utterances.map((u, i) => (
             <Fragment key={i}>
               {i > 0 && " "}
-              <span data-u={i} className={i === now ? "now" : undefined}>
+              <span data-u={i} className={i === now ? "now" : undefined} onClick={() => selectingText() || onSeek(u.start)}>
                 {u.text.trim()}
               </span>
             </Fragment>

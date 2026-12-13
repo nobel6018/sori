@@ -458,6 +458,17 @@ body.col-resizing {
 }
 /* 지금 말하는 발화만 형광펜처럼 칠한다(iPhone과 같다). 블록 전체를 칠하면 한 사람이 오래 말한 녹음은 화면 전체가 칠해진다.
    패딩 대신 그림자로 넓혀 줄이 밀리지 않고, 줄이 바뀌어도 줄마다 칠한다 */
+/* 문장을 누르면 그 문장부터 재생한다 */
+.block-text [data-u] {
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .block-text [data-u]:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--border);
+    text-underline-offset: 3px;
+  }
+}
 .block-text .now {
   background: var(--accent-soft);
   box-shadow: 0 0 0 2px var(--accent-soft);

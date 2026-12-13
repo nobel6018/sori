@@ -543,6 +543,11 @@ button.note-time {
 .transcript .block {
   margin: 14px 0;
 }
+/* 문장을 누르면 그 문장부터 재생한다. iOS는 커서가 pointer여야 span 탭을 click으로 넘긴다 */
+.transcript [data-u] {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
 /* 지금 말하는 발화만 형광펜처럼 칠한다. 블록 전체를 칠하면 한 사람이 오래 말한 녹음은 화면 전체가 칠해진다.
    패딩 대신 그림자로 넓혀 줄이 밀리지 않고, 줄이 바뀌어도 줄마다 칠한다 */
 .transcript .now {
