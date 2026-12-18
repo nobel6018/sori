@@ -90,6 +90,13 @@ export function RecordingView({ recording, allTags, progress, seekTo, onSeekDone
   }, [recording.id, load]);
 
   const rec = detail?.recording ?? recording;
+  const titleRef = useRef<HTMLInputElement>(null);
+
+  // 제목 입력은 비제어라 defaultValue가 마운트 때만 반영된다. AI 정리처럼 밖에서 제목이 바뀌면 따라가되, 고치는 중이면 그대로 둔다
+  useEffect(() => {
+    const el = titleRef.current;
+    if (el && document.activeElement !== el) el.value = rec.title;
+  }, [rec.title]);
   const transcript = detail?.transcript ?? null;
   const blocks = useMemo(() => toBlocks(transcript?.utterances ?? []), [transcript]);
   const speakers = useMemo(
@@ -284,6 +291,7 @@ export function RecordingView({ recording, allTags, progress, seekTo, onSeekDone
           #{rec.number}
         </button>
         <input
+          ref={titleRef}
           className="title-input"
           defaultValue={rec.title}
           aria-label="녹음 제목"
