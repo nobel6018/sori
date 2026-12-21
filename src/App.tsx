@@ -203,6 +203,11 @@ export default function App() {
             .setTitle(a.id, a.title)
             .catch((e) => setError(`제목을 바꾸지 못했습니다: ${e}`))
             .finally(refresh);
+        // 고친 전사는 앱이 recording-changed로 알려 열려 있는 녹음 화면이 다시 읽는다
+        case "editTranscript":
+          return api.editTranscript(a.id, a.edits).catch((e) => setError(`전사를 고치지 못했습니다: ${e}`));
+        case "restoreTranscript":
+          return api.restoreTranscript(a.id, a.indices).catch((e) => setError(`전사를 되돌리지 못했습니다: ${e}`));
         case "addReminders":
           return api
             .addTodosToReminders(a.id, a.todoIds)

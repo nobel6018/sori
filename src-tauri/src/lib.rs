@@ -15,6 +15,7 @@ pub mod summarize;
 mod tagger;
 mod sync;
 mod recorded_at;
+mod transcript_edit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -273,6 +274,37 @@ fn set_title(app: AppHandle, state: State<AppState>, id: String, title: String) 
         .map_err(err)?;
     sync::request(&app);
     Ok(recording)
+}
+
+/// 받아 적기가 틀린 낱말을 고친다(MCP의 sori://transcript 링크). 고치기마다 바뀐 문장 수를 돌려준다
+#[tauri::command]
+fn edit_transcript(app: AppHandle, state: State<AppState>, id: String, edits: Vec<transcript_edit::Edit>) -> CmdResult<Vec<usize>> {
+    change_transcript(&app, &state, &id, |t| transcript_edit::apply(t, &edits))
+}
+
+/// 고친 문장을 처음 받아 적은 글로 되돌린다. 비우면 고친 문장 모두. 되돌린 문장 수를 돌려준다
+#[tauri::command]
+fn restore_transcript(app: AppHandle, state: State<AppState>, id: String, indices: Vec<usize>) -> CmdResult<usize> {
+    change_transcript(&app, &state, &id, |t| transcript_edit::restore(t, &indices))
+}
+
+/// 전사를 고쳐 저장한다. 처리 중(앞 녹음을 기다리는 중 포함)이면 끝날 때 새 전사가 덮어쓰므로 받지 않는다
+fn change_transcript<T>(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+    change: impl FnOnce(&mut Transcript) -> Result<T, String>,
+) -> CmdResult<T> {
+    if state.cancels.lock().unwrap().contains_key(id) {
+        return Err("받아 적는 중인 녹음은 고칠 수 없습니다. 끝난 뒤 다시 요청해 주세요".into());
+    }
+    let mut transcript = state.store.get_transcript(id).map_err(err)?.ok_or("아직 전사가 없습니다")?;
+    let result = change(&mut transcript)?;
+    state.store.save_transcript(id, &transcript).map_err(err)?;
+    // 열려 있는 녹음 화면이 고친 전사를 다시 읽는다
+    let _ = app.emit("recording-changed", RecordingChanged { id: id.to_string() });
+    sync::request(app);
+    Ok(result)
 }
 
 /// 사람이 태그를 고친다. 고친 시각을 남겨 AI 자동 분류가 덮어쓰지 않게 한다(docs/organize.md)
@@ -1333,6 +1365,8 @@ pub fn run() {
             get_recording,
             update_recording,
             set_title,
+            edit_transcript,
+            restore_transcript,
             set_tags,
             organize_recording,
             get_todos,

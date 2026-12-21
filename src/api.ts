@@ -101,6 +101,15 @@ export interface Utterance {
   speaker: number;
   text: string;
   lang: string;
+  /** 고치기 전 받아 적은 문장. 고친 문장에만 있다(src-tauri/src/transcript_edit.rs) */
+  original?: string;
+}
+
+/** 고칠 문장(비우면 모든 문장) 안에서 find를 모두 replace로 바꾼다. src-tauri/src/transcript_edit.rs Edit와 같다 */
+export interface TranscriptEdit {
+  indices: number[];
+  find: string;
+  replace: string;
 }
 
 export interface Transcript {
@@ -214,6 +223,8 @@ export type AppAction =
   | { type: "summarize"; id: string; template: string | null }
   | { type: "nameSpeakers"; id: string; names: [number, string][] }
   | { type: "setTitle"; id: string; title: string }
+  | { type: "editTranscript"; id: string; edits: TranscriptEdit[] }
+  | { type: "restoreTranscript"; id: string; indices: number[] }
   | { type: "addReminders"; id: string; todoIds: string[] }
   | { type: "blocked"; message: string };
 
@@ -322,6 +333,10 @@ export const api = {
   getRecording: (id: string) => invoke<RecordingDetail>("get_recording", { id }),
   updateRecording: (recording: Recording) => invoke<void>("update_recording", { recording }),
   setTitle: (id: string, title: string) => invoke<Recording>("set_title", { id, title }),
+  /** 고치기마다 바뀐 문장 수 */
+  editTranscript: (id: string, edits: TranscriptEdit[]) => invoke<number[]>("edit_transcript", { id, edits }),
+  /** 되돌린 문장 수. indices를 비우면 고친 문장 모두 */
+  restoreTranscript: (id: string, indices: number[]) => invoke<number>("restore_transcript", { id, indices }),
   setTags: (id: string, tags: string[]) => invoke<Recording>("set_tags", { id, tags }),
   /** AI로 제목, 태그, 할 일 후보를 정리한다. 이미 정리했으면(force가 아니면) null */
   organize: (id: string, force = false) => invoke<Recording | null>("organize_recording", { id, force }),

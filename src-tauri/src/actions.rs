@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
+use crate::transcript_edit::Edit;
+
 pub const EVENT: &str = "app-action";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -45,6 +47,10 @@ pub enum Action {
     NameSpeakers { id: String, names: Vec<(u32, String)> },
     /// 제목을 바꾼다. 화면에서 고친 것과 같아 AI 정리가 다시 덮지 않는다
     SetTitle { id: String, title: String },
+    /// 받아 적기가 틀린 낱말을 고친다. 문장마다 처음 받아 적은 글을 남긴다
+    EditTranscript { id: String, edits: Vec<Edit> },
+    /// 고친 문장을 처음 받아 적은 글로 되돌린다. 비우면 고친 문장 모두
+    RestoreTranscript { id: String, indices: Vec<usize> },
     /// AI가 뽑은 할 일 중 고른 것을 미리 알림에 넣는다
     #[serde(rename_all = "camelCase")]
     AddReminders { id: String, todo_ids: Vec<String> },
@@ -66,6 +72,8 @@ impl Action {
                 | Action::Summarize { .. }
                 | Action::NameSpeakers { .. }
                 | Action::SetTitle { .. }
+                | Action::EditTranscript { .. }
+                | Action::RestoreTranscript { .. }
                 | Action::AddReminders { .. }
         )
     }
@@ -219,12 +227,44 @@ fn needs_token(action: &Action) -> bool {
             | Action::Summarize { .. }
             | Action::NameSpeakers { .. }
             | Action::SetTitle { .. }
+            | Action::EditTranscript { .. }
+            | Action::RestoreTranscript { .. }
             | Action::AddReminders { .. }
     )
 }
 
 /// 링크로 받는 제목의 최대 글자 수
 const TITLE_MAX: usize = 120;
+/// 전사 고치기 링크의 edits, restore JSON 최대 바이트 수
+const TRANSCRIPT_JSON_MAX: usize = 64 * 1024;
+/// 링크 하나로 보내는 고치기 최대 개수
+const EDITS_MAX: usize = 50;
+/// 고치기의 find, replace 최대 글자 수. 사람, 제품, 회사 이름을 고치는 데 쓴다
+const EDIT_TEXT_MAX: usize = 200;
+/// 고치기 하나, 되돌리기 하나가 고르는 문장 최대 개수
+const INDICES_MAX: usize = 10_000;
+
+/// edits=[{"indices":[3,4],"find":"..","replace":".."}]. indices를 비우면 모든 문장
+fn transcript_edits(json: &str) -> Option<Vec<Edit>> {
+    if json.len() > TRANSCRIPT_JSON_MAX {
+        return None;
+    }
+    let edits: Vec<Edit> = serde_json::from_str(json).ok()?;
+    let valid = |e: &Edit| {
+        (1..=EDIT_TEXT_MAX).contains(&e.find.chars().count())
+            && e.replace.chars().count() <= EDIT_TEXT_MAX
+            && e.indices.len() <= INDICES_MAX
+    };
+    ((1..=EDITS_MAX).contains(&edits.len()) && edits.iter().all(valid)).then_some(edits)
+}
+
+/// restore=[3,4]. 비우면 고친 문장 모두
+fn transcript_indices(json: &str) -> Option<Vec<usize>> {
+    if json.len() > TRANSCRIPT_JSON_MAX {
+        return None;
+    }
+    serde_json::from_str::<Vec<usize>>(json).ok().filter(|v| v.len() <= INDICES_MAX)
+}
 
 /// 요약 템플릿 id(meeting, one-on-one 같은 영문 소문자, 숫자, -, _)만 받는다
 fn template_id(v: Option<String>) -> Option<String> {
@@ -243,7 +283,7 @@ fn flag(v: Option<String>) -> Option<bool> {
 /// sori://record/toggle, sori://open?id=..&t=12.5, sori://import?path=..&path=..&process=1, sori://search?q=..,
 /// sori://process?id=..&speakers=3&lang=ko&diarize=1&summarize=1&template=meeting, sori://summarize?id=..&template=..,
 /// sori://speakers?id=..&name=0:영훈&name=1:시안, sori://title?id=..&title=..,
-/// sori://reminders?id=..&todo=<할 일 id>
+/// sori://reminders?id=..&todo=<할 일 id>, sori://transcript?id=..&edits=<JSON>, sori://transcript?id=..&restore=<JSON>
 pub fn parse_url(url: &Url) -> Option<Action> {
     if url.scheme() != "sori" {
         return None;
@@ -330,6 +370,15 @@ pub fn parse_url(url: &Url) -> Option<Action> {
                 return None;
             }
             Some(Action::AddReminders { id: query("id").filter(|id| uuid::Uuid::parse_str(id).is_ok())?, todo_ids })
+        }
+        ("transcript", "") => {
+            let id = query("id").filter(|id| uuid::Uuid::parse_str(id).is_ok())?;
+            // 고치기와 되돌리기 중 하나만 받는다
+            match (query("edits"), query("restore")) {
+                (Some(edits), None) => Some(Action::EditTranscript { id, edits: transcript_edits(&edits)? }),
+                (None, Some(restore)) => Some(Action::RestoreTranscript { id, indices: transcript_indices(&restore)? }),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -437,6 +486,8 @@ mod tests {
         assert!(needs_token(&Action::NameSpeakers { id: String::new(), names: vec![] }));
         assert!(needs_token(&Action::SetTitle { id: String::new(), title: String::new() }));
         assert!(needs_token(&Action::AddReminders { id: String::new(), todo_ids: vec![] }));
+        assert!(needs_token(&Action::EditTranscript { id: String::new(), edits: vec![] }));
+        assert!(needs_token(&Action::RestoreTranscript { id: String::new(), indices: vec![] }));
         assert!(needs_token(&Action::Process {
             id: String::new(),
             num_speakers: None,
@@ -538,6 +589,84 @@ mod tests {
         assert!(!Action::Summarize { id: String::new(), template: None }.shows_window());
         assert!(!Action::NameSpeakers { id: String::new(), names: vec![] }.shows_window());
         assert!(!Action::SetTitle { id: String::new(), title: String::new() }.shows_window());
+        assert!(!Action::EditTranscript { id: String::new(), edits: vec![] }.shows_window());
+        assert!(!Action::RestoreTranscript { id: String::new(), indices: vec![] }.shows_window());
+    }
+
+    /// 링크의 query 값으로 넣는다
+    fn encode(s: &str) -> String {
+        Url::parse_with_params("sori://x", &[("v", s)]).unwrap().query().unwrap()["v=".len()..].to_string()
+    }
+
+    #[test]
+    fn 전사_고치기_링크는_고칠_문장과_낱말을_읽는다() {
+        let id = "0b8e7c52-3f7a-4c3e-9d55-2a7f0b9a1c11";
+        let edits = encode(r#"[{"indices":[3,4],"find":"널스페이스","replace":"Null Space"},{"find":"소리","replace":"sori"}]"#);
+
+        let action = parse(&format!("sori://transcript?id={id}&edits={edits}&token=x"));
+
+        assert_eq!(
+            action,
+            Some(Action::EditTranscript {
+                id: id.into(),
+                edits: vec![
+                    Edit { indices: vec![3, 4], find: "널스페이스".into(), replace: "Null Space".into() },
+                    Edit { indices: vec![], find: "소리".into(), replace: "sori".into() },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn mcp가_만드는_전사_고치기_링크를_읽는다() {
+        // mcp/src/index.ts fixLines가 URLSearchParams로 만든 링크 그대로
+        let action = parse(
+            "sori://transcript?id=0b8e7c52-3f7a-4c3e-9d55-2a7f0b9a1c11&edits=%5B%7B%22indices%22%3A%5B2%2C3%5D%2C%22find%22%3A%22%EB%84%90%EC%8A%A4%ED%8E%98%EC%9D%B4%EC%8A%A4%22%2C%22replace%22%3A%22Null+Space+%24%26%22%7D%5D&token=x",
+        );
+
+        assert_eq!(
+            action,
+            Some(Action::EditTranscript {
+                id: "0b8e7c52-3f7a-4c3e-9d55-2a7f0b9a1c11".into(),
+                edits: vec![Edit { indices: vec![2, 3], find: "널스페이스".into(), replace: "Null Space $&".into() }],
+            })
+        );
+    }
+
+    #[test]
+    fn 전사_되돌리기_링크는_문장_번호를_읽는다() {
+        let id = "0b8e7c52-3f7a-4c3e-9d55-2a7f0b9a1c11";
+
+        assert_eq!(
+            parse(&format!("sori://transcript?id={id}&restore={}", encode("[1,2]"))),
+            Some(Action::RestoreTranscript { id: id.into(), indices: vec![1, 2] })
+        );
+        assert_eq!(
+            parse(&format!("sori://transcript?id={id}&restore={}", encode("[]"))),
+            Some(Action::RestoreTranscript { id: id.into(), indices: vec![] })
+        );
+    }
+
+    #[test]
+    fn 전사_고치기_링크의_잘못된_값은_받지_않는다() {
+        let id = "0b8e7c52-3f7a-4c3e-9d55-2a7f0b9a1c11";
+        let link = |q: &str| parse(&format!("sori://transcript?id={id}&{q}"));
+        let edits = |json: &str| link(&format!("edits={}", encode(json)));
+
+        assert_eq!(parse(&format!("sori://transcript?id=nope&edits={}", encode(r#"[{"find":"a","replace":"b"}]"#))), None);
+        assert_eq!(link(""), None);
+        // 고치기와 되돌리기를 함께 보내면 어느 쪽인지 모른다
+        assert_eq!(link(&format!("edits={}&restore={}", encode(r#"[{"find":"a","replace":"b"}]"#), encode("[]"))), None);
+        assert_eq!(edits("[]"), None);
+        assert_eq!(edits("not json"), None);
+        assert_eq!(edits(r#"[{"find":"","replace":"b"}]"#), None);
+        assert_eq!(edits(r#"[{"find":"a"}]"#), None);
+        assert_eq!(edits(r#"[{"indices":[-1],"find":"a","replace":"b"}]"#), None);
+        assert_eq!(edits(&format!(r#"[{{"find":"{}","replace":"b"}}]"#, "가".repeat(201))), None);
+        assert_eq!(edits(&format!(r#"[{{"find":"a","replace":"{}"}}]"#, "가".repeat(201))), None);
+        assert_eq!(edits(&format!("[{}]", vec![r#"{"find":"a","replace":"b"}"#; 51].join(","))), None);
+        assert_eq!(link(&format!("restore={}", encode("[1,\"a\"]"))), None);
+        assert_eq!(link(&format!("restore={}", encode(&format!("[{}]", vec!["1"; 70_000].join(","))))), None);
     }
 
     #[test]

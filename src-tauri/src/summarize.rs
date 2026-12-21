@@ -352,6 +352,7 @@ mod tests {
             speaker,
             text: text.to_string(),
             lang: "ko".to_string(),
+            original: None,
         }
     }
 

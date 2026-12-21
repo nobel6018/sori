@@ -188,6 +188,7 @@ mod tests {
                     speaker: i as i32 % 2,
                     text: t.to_string(),
                     lang: "ko".into(),
+                    original: None,
                 })
                 .collect(),
             origins: Default::default(),

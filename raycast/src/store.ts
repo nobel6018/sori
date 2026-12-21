@@ -25,6 +25,8 @@ export interface Utterance {
   end: number;
   speaker: number;
   text: string;
+  /** 고치기 전 받아 적은 문장. 고친 문장에만 있다 */
+  original?: string;
 }
 
 export interface Transcript {

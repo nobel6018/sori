@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     fn u(start: f32, speaker: i32, text: &str) -> transcribe::Utterance {
-        transcribe::Utterance { start, end: start + 1.0, speaker, text: text.into(), lang: "ko".into() }
+        transcribe::Utterance { start, end: start + 1.0, speaker, text: text.into(), lang: "ko".into(), original: None }
     }
 
     #[test]

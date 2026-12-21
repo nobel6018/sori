@@ -16,6 +16,9 @@ pub struct Utterance {
     pub speaker: i32,
     pub text: String,
     pub lang: String,
+    /// 고치기 전 받아 적은 문장. 처음 고칠 때 한 번만 채우고, 되돌리거나 원래 글로 돌아오면 비운다(transcript_edit.rs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
 }
 
 /// whisper 입력 창이 30초라 조각을 그보다 길게 만들지 않는다
@@ -283,6 +286,7 @@ fn run_chunk_scored(
             speaker: chunk.speaker,
             text,
             lang: lang.clone(),
+            original: None,
         });
     }
     let score = if prob_count > 0 { prob_sum / prob_count as f32 } else { 0.0 };
