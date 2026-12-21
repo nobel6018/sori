@@ -30,7 +30,7 @@ import {
 // 토큰을 붙인 sori:// 링크로 앱에 맡긴다(엔진과 설정이 앱에 있고, 파일을 앱과 동시에 쓰면 충돌한다)
 // @see ../README.md
 
-const server = new McpServer({ name: "sori", version: "0.7.0" });
+const server = new McpServer({ name: "sori", version: "0.8.0" });
 
 const text = (s: string) => ({ content: [{ type: "text" as const, text: s }] });
 const fail = (s: string) => ({ ...text(s), isError: true });
@@ -80,16 +80,37 @@ async function statusLine(r: Recording): Promise<string> {
  * (안 나누면 그 사람의 말이 회의 전체에 걸쳐 한 줄로 붙는다)
  */
 function transcriptLines(r: Recording, t: Transcript, filter: { from: number; to: number; speakers: Set<number> | null }) {
-  const lines: string[] = [];
+  const lines: { start: number; speaker: number; texts: string[]; edited: boolean }[] = [];
   let previous = -2;
   t.utterances.forEach((u, i) => {
     if (u.end < filter.from || u.start > filter.to) return;
     if (filter.speakers && !filter.speakers.has(u.speaker)) return;
-    if (previous === i - 1 && t.utterances[previous].speaker === u.speaker) lines[lines.length - 1] += ` ${u.text.trim()}`;
-    else lines.push(`[${formatTime(u.start)}] ${speakerName(r, u.speaker)}: ${u.text.trim()}`);
+    const edited = u.original != null;
+    const last = lines[lines.length - 1];
+    if (previous === i - 1 && t.utterances[previous].speaker === u.speaker) {
+      last.texts.push(u.text.trim());
+      last.edited ||= edited;
+    } else lines.push({ start: u.start, speaker: u.speaker, texts: [u.text.trim()], edited });
     previous = i;
   });
-  return lines;
+  // fix_transcript로 고친 줄은 읽는 사람이 알 수 있게 표시한다
+  return lines.map((l) => `[${formatTime(l.start)}] ${speakerName(r, l.speaker)}${l.edited ? " (고침)" : ""}: ${l.texts.join(" ")}`);
+}
+
+/**
+ * get_recording 전사 줄 앞의 시각으로 그 줄의 문장 번호를 찾는다. 그 시각에 시작한 문장부터 같은 화자가 이어 말한 문장까지다.
+ * 시각을 못 읽으면 null
+ */
+function lineIndices(t: Transcript, at: string | number): number[] | null {
+  const seconds = parseTime(at);
+  if (seconds === null) return null;
+  const want = formatTime(seconds);
+  const found = new Set<number>();
+  t.utterances.forEach((u, i) => {
+    if (formatTime(u.start) !== want) return;
+    for (let j = i; j < t.utterances.length && t.utterances[j].speaker === u.speaker; j++) found.add(j);
+  });
+  return [...found].sort((a, b) => a - b);
 }
 
 /** 화자별 발화 시간. 화자 이름을 붙일 때 누가 누구인지 가늠하는 데 쓴다 */
@@ -267,7 +288,8 @@ server.registerTool(
     title: "sori 녹음 읽기",
     description:
       "녹음 하나의 정보(처리 상태와 진행률 포함), 화자별 발화 시간, 최근 요약, 메모, 전사를 마크다운으로 돌려준다. " +
-      "긴 회의는 from, to(시각), speaker(화자)로 전사 일부만 읽고, max_chars로 길이를 줄인다",
+      "긴 회의는 from, to(시각), speaker(화자)로 전사 일부만 읽고, max_chars로 길이를 줄인다. " +
+      "fix_transcript로 고친 줄에는 화자 이름 뒤에 (고침)이 붙는다",
     inputSchema: {
       id: ID,
       transcript: z.boolean().default(true).describe("전사를 함께 돌려줄지"),
@@ -533,6 +555,127 @@ server.registerTool(
     const ok = await waitUntil(async () => (await getRecording(r.id))?.title === title, 30);
     if (!ok) return fail(NOT_RECEIVED("0.13.0"));
     return text(`#${r.number ?? "?"} 제목을 바꿨습니다: ${r.title} → ${title}`);
+  },
+);
+
+const AT = z.union([z.string(), z.number()]);
+/** 링크로 보내는 edits, restore JSON 최대 바이트 수. src-tauri/src/actions.rs TRANSCRIPT_JSON_MAX와 같다 */
+const TRANSCRIPT_JSON_MAX = 64 * 1024;
+
+type Fix = { find: string; replace: string; at?: string | number };
+
+/** at들을 문장 번호로 바꾼다. 못 찾은 시각이 있으면 이유를 돌려준다 */
+function resolveLines(t: Transcript, at: (string | number)[]): number[] | string {
+  const out = new Set<number>();
+  for (const a of at) {
+    const hit = lineIndices(t, a);
+    if (hit === null) return `시각을 읽지 못했습니다: ${a}. "12:30", "1:02:03", 초(숫자)로 주세요.`;
+    if (!hit.length) return `${a}에 시작하는 전사 줄이 없습니다. get_recording 전사 줄 앞의 시각을 그대로 주세요.`;
+    hit.forEach((i) => out.add(i));
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+async function fixLines(r: Recording, t: Transcript, fixes: Fix[]) {
+  // 앱과 같은 규칙(문장 안의 find를 모두 replace로)으로 미리 고쳐 보고, 바뀐 문장 수와 기다릴 결과를 얻는다
+  const texts = t.utterances.map((u) => u.text);
+  const edits: { indices: number[]; find: string; replace: string }[] = [];
+  const counts: number[] = [];
+  for (const f of fixes) {
+    const indices = f.at === undefined ? [] : resolveLines(t, [f.at]);
+    if (typeof indices === "string") return fail(indices);
+    let changed = 0;
+    for (const i of indices.length ? indices : texts.keys()) {
+      // replaceAll은 replace 안의 $&를 특수 문자로 읽는다. 앱(Rust)처럼 글자 그대로 바꾼다
+      const next = texts[i].split(f.find).join(f.replace);
+      if (next !== texts[i]) {
+        texts[i] = next;
+        changed++;
+      }
+    }
+    const where = f.at === undefined ? "전사" : `${f.at} 줄`;
+    if (!changed) return fail(`${where}에서 찾지 못했습니다: "${f.find}". 띄어쓰기까지 get_recording 전사 그대로 주세요.`);
+    edits.push({ indices, find: f.find, replace: f.replace });
+    counts.push(changed);
+  }
+  const json = JSON.stringify(edits);
+  if (Buffer.byteLength(json) > TRANSCRIPT_JSON_MAX) return fail("한 번에 고칠 양이 너무 많습니다. 나눠서 보내 주세요.");
+
+  const error = await send("transcript", new URLSearchParams({ id: r.id, edits: json }));
+  if (error) return fail(error);
+  const ok = await waitUntil(async () => {
+    const now = await getTranscript(r.id);
+    return now?.utterances.length === texts.length && now.utterances.every((u, i) => u.text === texts[i]);
+  }, 30);
+  if (!ok) return fail(NOT_RECEIVED("0.17.0"));
+  return text(
+    [
+      `${label(r)} 전사를 고쳤습니다.`,
+      ...fixes.map((f, k) => `- "${f.find}" → "${f.replace}"${f.at === undefined ? "" : ` (${f.at} 줄)`}: 문장 ${counts[k]}개`),
+      "처음 받아 적은 글은 남아 있어 restore로 되돌릴 수 있습니다.",
+    ].join("\n"),
+  );
+}
+
+async function restoreLines(r: Recording, t: Transcript, at: (string | number)[]) {
+  const lines = at.length ? resolveLines(t, at) : [...t.utterances.keys()];
+  if (typeof lines === "string") return fail(lines);
+  const targets = lines.filter((i) => t.utterances[i].original != null);
+  if (!targets.length) return fail(at.length ? "고른 줄에 고친 문장이 없습니다." : `${label(r)}에 고친 문장이 없습니다.`);
+
+  // 전부 되돌릴 때는 빈 목록을 보낸다(앱이 고친 문장을 모두 찾는다)
+  const error = await send("transcript", new URLSearchParams({ id: r.id, restore: JSON.stringify(at.length ? targets : []) }));
+  if (error) return fail(error);
+  const ok = await waitUntil(async () => {
+    const now = await getTranscript(r.id);
+    return !!now && targets.every((i) => now.utterances[i]?.original == null);
+  }, 30);
+  if (!ok) return fail(NOT_RECEIVED("0.17.0"));
+  return text(`${label(r)} 문장 ${targets.length}개를 처음 받아 적은 글로 되돌렸습니다.`);
+}
+
+server.registerTool(
+  "fix_transcript",
+  {
+    title: "sori 전사 고치기",
+    description:
+      "받아 적기가 잘못 알아들은 사람, 제품, 회사 이름 같은 낱말을 고친다. get_recording으로 전사를 읽은 뒤 쓰고, " +
+      "부르기 전에 고칠 목록(찾을 글 → 바꿀 글, 줄 시각)을 사용자에게 보여 주고 허락받는다. " +
+      "at(get_recording 전사 줄 앞의 시각)을 주면 그 줄에서만, 비우면 전사 전체에서 find를 모두 replace로 바꾼다. " +
+      "문장마다 처음 받아 적은 글을 남기므로 restore로 되돌릴 수 있다. 고친 줄은 get_recording에 (고침)으로 표시된다. " +
+      "다시 받아 적으면(process_recording) 고친 내용은 사라진다",
+    inputSchema: {
+      id: ID,
+      fixes: z
+        .array(
+          z.object({
+            find: z.string().min(1).max(200).describe("잘못 받아 적은 글. 띄어쓰기까지 전사 그대로"),
+            replace: z.string().max(200).describe("바꿀 글"),
+            at: AT.optional().describe('고칠 줄의 시각. get_recording 전사 줄 앞의 "12:30", "1:02:03"이나 초. 비우면 전사 전체'),
+          }),
+        )
+        .min(1)
+        .max(50)
+        .optional()
+        .describe("고칠 목록. 차례로 적용한다. restore와 함께 쓰지 않는다"),
+      restore: z
+        .union([z.boolean(), z.array(AT).min(1)])
+        .optional()
+        .describe("되돌리기. true면 고친 문장 모두, 시각 목록이면 그 줄만 처음 받아 적은 글로 돌린다"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  async ({ id, fixes, restore }) => {
+    const r = await findRecording(id);
+    if (!r) return notFound(id);
+    const restoring = restore !== undefined && restore !== false;
+    if (restoring === !!fixes) return fail("fixes와 restore 중 하나만 주세요.");
+    // 처리가 끝나면 새 전사가 고친 내용을 덮어쓴다. 앱도 같은 조건으로 한 번 더 막는다
+    if (r.status === "processing") return fail(`${label(r)}은 받아 적는 중입니다. 끝난 뒤 고쳐 주세요.`);
+    const t = await getTranscript(r.id);
+    if (!t) return fail(`${label(r)}은 아직 전사가 없습니다.`);
+    if (restoring) return restoreLines(r, t, restore === true ? [] : restore);
+    return fixLines(r, t, fixes!);
   },
 );
 
