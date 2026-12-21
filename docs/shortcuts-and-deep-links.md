@@ -65,6 +65,8 @@ sori가 앞에 없어도 동작합니다. 설정에서 바꾸고, Backspace로 �
 | `sori://speakers?id=<녹음 id>&name=<화자 번호>:<이름>&token=<토큰>` | 화자 이름 붙이기. 화자 번호는 0부터, `name`은 여러 번. 빈 이름은 지움 | 아니요 |
 | `sori://title?id=<녹음 id>&title=<제목>&token=<토큰>` | 제목 바꾸기(1~120자). 사람이 고친 제목으로 남아 AI 정리가 덮지 않음 | 아니요 |
 | `sori://reminders?id=<녹음 id>&todo=<할 일 id>&token=<토큰>` | 고른 할 일을 미리 알림에 넣음 | 아니요 |
+| `sori://transcript?id=<녹음 id>&edits=<JSON>&token=<토큰>` | 전사 고치기. `edits`는 `[{"indices":[3,4],"find":"..","replace":".."}]`이고, 고른 문장(`indices`를 비우면 모든 문장) 안의 `find`를 모두 `replace`로 바꿈. 처음 받아 적은 글은 문장마다 남김 | 아니요 |
+| `sori://transcript?id=<녹음 id>&restore=<JSON>&token=<토큰>` | 고친 문장 되돌리기. `restore`는 문장 번호 목록(`[3,4]`), 비우면(`[]`) 고친 문장 모두 | 아니요 |
 
 처리와 요약 링크는 MCP 서버(`mcp/`)가 씁니다. 창을 앞으로 가져오지 않고 뒤에서 처리하며, 진행 표시는 목록과 녹음 화면에 평소처럼 나옵니다(`App.tsx` `handleAction`, `processOne`). 화면 버튼과 달리 링크는 아무 때나 오므로, 녹음 중이거나 이미 처리 중인 녹음은 건너뛰고 알립니다.
 
@@ -74,7 +76,7 @@ macOS에서는 설치된 앱(.app)만 링크를 받습니다. `pnpm tauri dev`�
 
 ### 링크 토큰
 
-웹 페이지도 `sori://` 링크를 열 수 있습니다. 브라우저의 "sori를 여시겠습니까?" 확인창에서 "항상 허용"을 고른 사용자라면, 아무 웹 페이지나 몰래 녹음을 켤 수 있게 됩니다. 그래서 마이크를 켜는 링크(`record/*`), 이 컴퓨터의 파일을 읽는 링크(`import`), 전사와 요약을 덮어쓰거나 이름, 미리 알림을 바꾸는 링크(`process`, `summarize`, `speakers`, `reminders`)는 `token`을 함께 보내야 합니다(`actions::needs_token`). 처리와 요약은 CPU와 요약 사용량도 씁니다.
+웹 페이지도 `sori://` 링크를 열 수 있습니다. 브라우저의 "sori를 여시겠습니까?" 확인창에서 "항상 허용"을 고른 사용자라면, 아무 웹 페이지나 몰래 녹음을 켤 수 있게 됩니다. 그래서 마이크를 켜는 링크(`record/*`), 이 컴퓨터의 파일을 읽는 링크(`import`), 전사와 요약을 덮어쓰거나 고치고 이름, 제목, 미리 알림을 바꾸는 링크(`process`, `summarize`, `transcript`, `speakers`, `title`, `reminders`)는 `token`을 함께 보내야 합니다(`actions::needs_token`). 처리와 요약은 CPU와 요약 사용량도 씁니다.
 
 - sori는 처음 실행할 때 데이터 폴더에 `link-token` 파일을 만듭니다(macOS `~/Library/Application Support/com.nobel6018.sori/link-token`, 권한 600). 이 컴퓨터의 사용자 권한으로 도는 프로그램만 읽을 수 있고, 웹 페이지는 읽지 못합니다
 - 토큰이 없거나 틀리면 요청을 버리고 창을 띄워 막았다고 알립니다
