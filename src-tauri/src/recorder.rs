@@ -48,8 +48,17 @@ pub struct Track {
     pub path: PathBuf,
 }
 
-enum Event {
-    Samples(usize, Vec<f32>),
+/// 스트림이 보내는 소식. generation은 트랙을 다시 열 때마다 늘어, 닫은 스트림이 늦게 보낸 것을 가려낸다
+struct Event {
+    index: usize,
+    generation: u32,
+    kind: EventKind,
+}
+
+enum EventKind {
+    Samples(Vec<f32>),
+    /// 장치 형식이 바뀌어 스트림을 다시 열어야 한다
+    Invalidated(String),
     StreamError(String),
 }
 
@@ -88,6 +97,13 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// 레벨 미터 이벤트 간격
 const LEVEL_INTERVAL: Duration = Duration::from_millis(66);
 
+/// 형식이 바뀐 장치를 다시 열기까지 기다리는 시간. 블루투스가 통화 모드로 넘어가는 동안은 열어도 곧 다시 끊긴다
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
+/// 이만큼 잇달아 실패하면(약 10초) 녹음을 멈추고 알린다
+const REOPEN_ATTEMPTS: u32 = 20;
+/// 마지막 실패에서 이만큼 지났으면 새로 생긴 문제로 보고 횟수를 다시 센다
+const REOPEN_RESET: Duration = Duration::from_secs(10);
+
 type Writer = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
 
 /// 트랙마다 장치 기본 샘플레이트 그대로 16비트 모노 WAV로 녹음한다.
@@ -124,12 +140,12 @@ fn run(
     on_interrupted: impl FnOnce(String),
 ) -> Result<Finished> {
     let (tx, rx) = mpsc::channel::<Event>();
-    let setup = || -> Result<(Vec<cpal::Stream>, Vec<Writer>, Vec<u32>)> {
+    let setup = || -> Result<(Vec<Option<cpal::Stream>>, Vec<Writer>, Vec<u32>)> {
         let mut streams = Vec::new();
         let mut writers = Vec::new();
         let mut rates = Vec::new();
         for (index, track) in tracks.iter().enumerate() {
-            let (stream, rate) = open_stream(&track.source, index, tx.clone())?;
+            let (stream, rate) = open_stream(&track.source, index, 0, tx.clone())?;
             rates.push(rate);
             writers.push(hound::WavWriter::create(
                 &track.path,
@@ -149,10 +165,10 @@ fn run(
                 Source::System => "시스템 소리 녹음을 시작하지 못했습니다. 시스템 오디오 녹음 권한을 확인해 주세요",
             })?;
         }
-        Ok((streams, writers, rates))
+        Ok((streams.into_iter().map(Some).collect(), writers, rates))
     };
 
-    let (streams, mut writers, rates) = match setup() {
+    let (mut streams, mut writers, rates) = match setup() {
         Ok(v) => {
             let _ = ready_tx.send(Ok(()));
             v
@@ -171,6 +187,8 @@ fn run(
     let mut last_flush = Instant::now();
     let mut last_level = Instant::now();
     let mut interrupted = None;
+    let mut resamplers: Vec<Resampler> = rates.iter().map(|&rate| Resampler::new(rate, rate)).collect();
+    let mut reopens: Vec<Reopen> = rates.iter().map(|_| Reopen::default()).collect();
 
     // 쓰기 실패(디스크 가득 참 등)도 장치 오류처럼 "중간에 끊김"으로 다룬다. 그때까지 쓴 파일은 아래에서 마무리한다
     let result = (|| -> Result<()> {
@@ -178,18 +196,57 @@ fn run(
             if stop_rx.try_recv().is_ok() {
                 return Ok(());
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Event::Samples(i, samples)) => {
-                    write_samples(&mut writers[i], &samples)?;
-                    peaks[i] = samples.iter().fold(peaks[i], |p, s| p.max(s.abs()));
-                    written[i] += samples.len() as u64;
-                }
-                Ok(Event::StreamError(e)) => {
-                    interrupted = Some(e);
-                    return Ok(());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+            // 장치를 다시 여는 동안 밀린 샘플까지 모두 쓴 뒤 빈 시간을 잰다. 하나만 쓰고 재면 밀린 만큼을 무음으로 잘못 채운다
+            let mut next = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            while let Some(Event { index: i, generation, kind }) = next {
+                if generation == reopens[i].generation {
+                    match kind {
+                        EventKind::Samples(samples) => {
+                            let samples = resamplers[i].process(samples);
+                            write_samples(&mut writers[i], &samples)?;
+                            peaks[i] = samples.iter().fold(peaks[i], |p, s| p.max(s.abs()));
+                            written[i] += samples.len() as u64;
+                        }
+                        EventKind::Invalidated(e) => {
+                            streams[i] = None;
+                            if !reopens[i].failed(Instant::now()) {
+                                interrupted = Some(e);
+                                return Ok(());
+                            }
+                        }
+                        EventKind::StreamError(e) => {
+                            interrupted = Some(e);
+                            return Ok(());
+                        }
+                    }
+                }
+                next = rx.try_recv().ok();
+            }
+            for i in 0..tracks.len() {
+                if !reopens[i].due(Instant::now()) {
+                    continue;
+                }
+                let opened = open_stream(&tracks[i].source, i, reopens[i].generation, tx.clone())
+                    .and_then(|(stream, rate)| {
+                        stream.play()?;
+                        Ok((stream, rate))
+                    });
+                match opened {
+                    Ok((stream, rate)) => {
+                        streams[i] = Some(stream);
+                        resamplers[i] = Resampler::new(rate, rates[i]);
+                    }
+                    Err(e) => {
+                        if !reopens[i].failed(Instant::now()) {
+                            interrupted = Some(format!("{e:#}"));
+                            return Ok(());
+                        }
+                    }
+                }
             }
             pad_gaps(&mut writers, &mut written, &rates, started.elapsed())?;
             if last_level.elapsed() >= LEVEL_INTERVAL {
@@ -211,8 +268,12 @@ fn run(
 
     // 스트림을 먼저 멈춘 뒤 채널에 남은 샘플까지 받아 적는다
     drop(streams);
-    while let Ok(event) = rx.try_recv() {
-        if let Event::Samples(i, samples) = event {
+    while let Ok(Event { index: i, generation, kind }) = rx.try_recv() {
+        if generation != reopens[i].generation {
+            continue;
+        }
+        if let EventKind::Samples(samples) = kind {
+            let samples = resamplers[i].process(samples);
             if write_samples(&mut writers[i], &samples).is_ok() {
                 written[i] += samples.len() as u64;
             }
@@ -235,6 +296,75 @@ fn run(
     }
 
     Ok(Finished { interrupted })
+}
+
+/// 트랙 하나를 다시 여는 일정. AirPods처럼 마이크를 켜는 순간 출력 샘플레이트가 바뀌는 장치는
+/// 시스템 소리 스트림이 시작하자마자 끊기므로, 녹음을 멈추지 않고 그 트랙만 새 형식으로 다시 연다
+#[derive(Default)]
+struct Reopen {
+    generation: u32,
+    attempts: u32,
+    last_failure: Option<Instant>,
+    next_try: Option<Instant>,
+}
+
+impl Reopen {
+    /// 스트림이 끊겼거나 다시 열지 못했다. 다시 시도할 횟수가 남았으면 다음 시도를 잡고 true를 준다
+    fn failed(&mut self, now: Instant) -> bool {
+        if self.last_failure.is_some_and(|t| now.duration_since(t) > REOPEN_RESET) {
+            self.attempts = 0;
+        }
+        self.generation += 1;
+        self.attempts += 1;
+        self.last_failure = Some(now);
+        self.next_try = Some(now + REOPEN_DELAY);
+        self.attempts <= REOPEN_ATTEMPTS
+    }
+
+    /// 다시 열 때가 됐으면 한 번만 true를 준다
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self.next_try.is_some_and(|t| now >= t);
+        if due {
+            self.next_try = None;
+        }
+        due
+    }
+}
+
+/// 다시 연 장치의 샘플레이트를 트랙 파일의 샘플레이트에 맞춘다(WAV는 중간에 바꿀 수 없다).
+/// 조각 사이가 끊기지 않게 직전 샘플과 위치를 기억한다. 목소리 전사용이라 선형 보간으로 충분하다
+struct Resampler {
+    /// 출력 샘플 하나마다 나아가는 입력 샘플 수
+    step: f64,
+    /// 다음 출력 샘플의 위치. 0은 직전 조각의 마지막 샘플(prev), 1은 이번 조각의 첫 샘플
+    pos: f64,
+    prev: f32,
+}
+
+impl Resampler {
+    fn new(from: u32, to: u32) -> Self {
+        Self { step: from as f64 / to as f64, pos: 1.0, prev: 0.0 }
+    }
+
+    fn process(&mut self, input: Vec<f32>) -> Vec<f32> {
+        if self.step == 1.0 || input.is_empty() {
+            return input;
+        }
+        let at = |i: usize| if i == 0 { self.prev } else { input[i - 1] };
+        let mut out = Vec::with_capacity((input.len() as f64 / self.step) as usize + 1);
+        let mut pos = self.pos;
+        while pos <= input.len() as f64 {
+            let i = pos as usize;
+            let frac = (pos - i as f64) as f32;
+            let a = at(i);
+            let b = if frac > 0.0 { at(i + 1) } else { a };
+            out.push(a + (b - a) * frac);
+            pos += self.step;
+        }
+        self.pos = pos - input.len() as f64;
+        self.prev = input[input.len() - 1];
+        out
+    }
 }
 
 /// 트랙이 실제 흐른 시간보다 이만큼 넘게 짧아지면 무음으로 채운다
@@ -267,7 +397,7 @@ fn write_samples(writer: &mut Writer, samples: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn open_stream(source: &Source, index: usize, tx: mpsc::Sender<Event>) -> Result<(cpal::Stream, u32)> {
+fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<Event>) -> Result<(cpal::Stream, u32)> {
     let host = cpal::default_host();
     let (device, config) = match source {
         Source::Mic(device_id) => {
@@ -304,10 +434,10 @@ fn open_stream(source: &Source, index: usize, tx: mpsc::Sender<Event>) -> Result
     let rate = config.sample_rate();
     let channels = config.channels() as usize;
     let stream = match config.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config.into(), channels, index, tx)?,
-        SampleFormat::I16 => build::<i16>(&device, config.into(), channels, index, tx)?,
-        SampleFormat::I32 => build::<i32>(&device, config.into(), channels, index, tx)?,
-        SampleFormat::U16 => build::<u16>(&device, config.into(), channels, index, tx)?,
+        SampleFormat::F32 => build::<f32>(&device, config.into(), channels, index, generation, tx)?,
+        SampleFormat::I16 => build::<i16>(&device, config.into(), channels, index, generation, tx)?,
+        SampleFormat::I32 => build::<i32>(&device, config.into(), channels, index, generation, tx)?,
+        SampleFormat::U16 => build::<u16>(&device, config.into(), channels, index, generation, tx)?,
         other => return Err(eyre!("지원하지 않는 샘플 형식입니다: {other}")),
     };
     Ok((stream, rate))
@@ -318,6 +448,7 @@ fn build<T>(
     config: cpal::StreamConfig,
     channels: usize,
     index: usize,
+    generation: u32,
     tx: mpsc::Sender<Event>,
 ) -> Result<cpal::Stream>
 where
@@ -332,13 +463,18 @@ where
                 .chunks_exact(channels)
                 .map(|frame| frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32)
                 .collect();
-            let _ = tx.send(Event::Samples(index, mono));
+            let _ = tx.send(Event { index, generation, kind: EventKind::Samples(mono) });
         },
         move |err: cpal::Error| match err.kind() {
             // 몇 ms가 빠지는 경고라 녹음은 계속한다. 앱이 백그라운드에서 느려질 때 자주 난다
             cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {}
-            _ => {
-                let _ = err_tx.send(Event::StreamError(err.to_string()));
+            kind => {
+                let message = err.to_string();
+                let kind = match kind {
+                    cpal::ErrorKind::StreamInvalidated => EventKind::Invalidated(message),
+                    _ => EventKind::StreamError(message),
+                };
+                let _ = err_tx.send(Event { index, generation, kind });
             }
         },
         None,
@@ -444,6 +580,47 @@ mod tests {
 
         assert_eq!(written[0], 12_800);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 바뀐_샘플레이트를_파일에_맞추고_조각_사이가_이어진다() {
+        for (from, to) in [(24_000u32, 48_000u32), (16_000, 48_000), (48_000, 24_000), (44_100, 48_000)] {
+            let tone = |rate: u32, n: usize| (n as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin();
+            let input: Vec<f32> = (0..from as usize).map(|n| tone(from, n)).collect();
+            let mut resampler = Resampler::new(from, to);
+            // 장치가 주는 조각 크기가 제각각이어도 결과가 같아야 한다
+            let mut out = Vec::new();
+            let mut rest = &input[..];
+            for size in [512usize, 1, 333, 480].into_iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (chunk, tail) = rest.split_at(size.min(rest.len()));
+                out.extend(resampler.process(chunk.to_vec()));
+                rest = tail;
+            }
+            assert!(out.len().abs_diff(to as usize) <= 3, "{from}->{to}: {}", out.len());
+            for (n, s) in out.iter().enumerate() {
+                assert!((s - tone(to, n)).abs() < 0.01, "{from}->{to} {n}번째");
+            }
+        }
+    }
+
+    #[test]
+    fn 잇달아_실패하면_포기하고_한참_뒤의_실패는_새로_센다() {
+        let mut reopen = Reopen::default();
+        let mut now = Instant::now();
+        assert!(reopen.failed(now));
+        assert!(!reopen.due(now));
+        assert!(reopen.due(now + REOPEN_DELAY));
+        assert!(!reopen.due(now + REOPEN_DELAY), "한 번만 연다");
+
+        for _ in 1..REOPEN_ATTEMPTS {
+            now += REOPEN_DELAY;
+            assert!(reopen.failed(now));
+        }
+        assert!(!reopen.failed(now + REOPEN_DELAY));
+        assert!(reopen.failed(now + REOPEN_DELAY + REOPEN_RESET * 2));
     }
 
     #[test]
