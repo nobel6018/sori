@@ -57,7 +57,7 @@ struct Event {
 
 enum EventKind {
     Samples(Vec<f32>),
-    /// 장치 형식이 바뀌어 스트림을 다시 열어야 한다
+    /// 장치 형식이 바뀌었거나 장치가 빠져 스트림을 다시 열어야 한다
     Invalidated(String),
     StreamError(String),
 }
@@ -104,6 +104,10 @@ const REOPEN_ATTEMPTS: u32 = 20;
 /// 마지막 실패에서 이만큼 지났으면 새로 생긴 문제로 보고 횟수를 다시 센다
 const REOPEN_RESET: Duration = Duration::from_secs(10);
 
+/// 기본 출력 장치가 바뀌었는지 보는 간격. 시스템 소리 스트림은 열 때의 장치에 묶여 있고, 출력이 다른 장치로
+/// 옮겨 가도 오류 없이 무음만 보내므로 직접 확인해야 한다
+const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 type Writer = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
 
 /// 트랙마다 장치 기본 샘플레이트 그대로 16비트 모노 WAV로 녹음한다.
@@ -140,13 +144,16 @@ fn run(
     on_interrupted: impl FnOnce(String),
 ) -> Result<Finished> {
     let (tx, rx) = mpsc::channel::<Event>();
-    let setup = || -> Result<(Vec<Option<cpal::Stream>>, Vec<Writer>, Vec<u32>)> {
+    type Setup = (Vec<Option<cpal::Stream>>, Vec<Writer>, Vec<u32>, Vec<Option<cpal::DeviceId>>);
+    let setup = || -> Result<Setup> {
         let mut streams = Vec::new();
+        let mut devices = Vec::new();
         let mut writers = Vec::new();
         let mut rates = Vec::new();
         for (index, track) in tracks.iter().enumerate() {
-            let (stream, rate) = open_stream(&track.source, index, 0, tx.clone())?;
+            let Opened { stream, rate, device } = open_stream(&track.source, index, 0, tx.clone())?;
             rates.push(rate);
+            devices.push(device);
             writers.push(hound::WavWriter::create(
                 &track.path,
                 hound::WavSpec {
@@ -165,10 +172,10 @@ fn run(
                 Source::System => "시스템 소리 녹음을 시작하지 못했습니다. 시스템 오디오 녹음 권한을 확인해 주세요",
             })?;
         }
-        Ok((streams.into_iter().map(Some).collect(), writers, rates))
+        Ok((streams.into_iter().map(Some).collect(), writers, rates, devices))
     };
 
-    let (mut streams, mut writers, rates) = match setup() {
+    let (mut streams, mut writers, rates, mut devices) = match setup() {
         Ok(v) => {
             let _ = ready_tx.send(Ok(()));
             v
@@ -186,6 +193,7 @@ fn run(
     let mut peaks = vec![0.0f32; writers.len()];
     let mut last_flush = Instant::now();
     let mut last_level = Instant::now();
+    let mut last_output_check = Instant::now();
     let mut interrupted = None;
     let mut resamplers: Vec<Resampler> = rates.iter().map(|&rate| Resampler::new(rate, rate)).collect();
     let mut reopens: Vec<Reopen> = rates.iter().map(|_| Reopen::default()).collect();
@@ -226,18 +234,32 @@ fn run(
                 }
                 next = rx.try_recv().ok();
             }
+            if last_output_check.elapsed() >= OUTPUT_CHECK_INTERVAL {
+                last_output_check = Instant::now();
+                for i in 0..tracks.len() {
+                    let watching = matches!(tracks[i].source, Source::System) && streams[i].is_some();
+                    if watching && output_moved(devices[i].as_ref(), loopback_output().as_ref()) {
+                        streams[i] = None;
+                        if !reopens[i].failed(Instant::now()) {
+                            interrupted = Some("출력 장치가 계속 바뀌어 시스템 소리를 녹음하지 못했습니다".into());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             for i in 0..tracks.len() {
                 if !reopens[i].due(Instant::now()) {
                     continue;
                 }
                 let opened = open_stream(&tracks[i].source, i, reopens[i].generation, tx.clone())
-                    .and_then(|(stream, rate)| {
-                        stream.play()?;
-                        Ok((stream, rate))
+                    .and_then(|opened| {
+                        opened.stream.play()?;
+                        Ok(opened)
                     });
                 match opened {
-                    Ok((stream, rate)) => {
+                    Ok(Opened { stream, rate, device }) => {
                         streams[i] = Some(stream);
+                        devices[i] = device;
                         resamplers[i] = Resampler::new(rate, rates[i]);
                     }
                     Err(e) => {
@@ -397,14 +419,39 @@ fn write_samples(writer: &mut Writer, samples: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<Event>) -> Result<(cpal::Stream, u32)> {
+/// cpal은 macOS에서 입력도 되는 출력 장치(일부 헤드셋)를 루프백 대신 그 장치의 마이크로 연다.
+/// 그러면 시스템 소리 대신 마이크 소리가 녹음되므로 이런 장치는 쓰지 않는다
+fn supports_loopback(device: &cpal::Device) -> bool {
+    !(cfg!(target_os = "macos") && device.supports_input())
+}
+
+/// 지금 기본 출력 장치. 시스템 소리를 녹음할 수 없는 장치면 None이다
+fn loopback_output() -> Option<cpal::DeviceId> {
+    cpal::default_host().default_output_device().filter(supports_loopback)?.id().ok()
+}
+
+/// 시스템 소리 트랙을 새 출력 장치로 옮겨 열어야 하는지 본다. 새 장치를 녹음할 수 없으면(None) 그대로 둔다.
+/// 옮기면 다시 열기에 거듭 실패해 마이크 녹음까지 멈추기 때문이다
+fn output_moved<T: PartialEq>(opened: Option<&T>, current: Option<&T>) -> bool {
+    current.is_some() && opened != current
+}
+
+struct Opened {
+    stream: cpal::Stream,
+    rate: u32,
+    device: Option<cpal::DeviceId>,
+}
+
+fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<Event>) -> Result<Opened> {
     let host = cpal::default_host();
     let (device, config) = match source {
         Source::Mic(device_id) => {
             let device = match device_id {
                 Some(id) => {
                     let id = id.parse().map_err(|e| eyre!("잘못된 장치 id입니다: {e}"))?;
-                    host.device_by_id(&id)
+                    let chosen = host.device_by_id(&id);
+                    // 녹음하다 고른 마이크가 빠졌으면(AirPods를 케이스에 넣는 등) 기본 마이크로 이어 간다
+                    if chosen.is_none() && generation > 0 { host.default_input_device() } else { chosen }
                 }
                 None => host.default_input_device(),
             }
@@ -416,9 +463,7 @@ fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<
             let device = host
                 .default_output_device()
                 .ok_or_else(|| eyre!("소리를 내보내는 출력 장치를 찾을 수 없습니다"))?;
-            // cpal은 macOS에서 입력도 되는 출력 장치(일부 헤드셋)를 루프백 대신 그 장치의 마이크로 연다.
-            // 그러면 시스템 소리 대신 마이크 소리가 녹음되므로 미리 막는다
-            if cfg!(target_os = "macos") && device.supports_input() {
+            if !supports_loopback(&device) {
                 let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
                 return Err(eyre!(
                     "지금 출력 장치({name})는 시스템 소리 녹음을 지원하지 않습니다. 출력을 다른 장치로 바꾸거나 시스템 소리 녹음을 꺼 주세요"
@@ -431,6 +476,7 @@ fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<
         }
     };
 
+    let id = device.id().ok();
     let rate = config.sample_rate();
     let channels = config.channels() as usize;
     let stream = match config.sample_format() {
@@ -440,7 +486,7 @@ fn open_stream(source: &Source, index: usize, generation: u32, tx: mpsc::Sender<
         SampleFormat::U16 => build::<u16>(&device, config.into(), channels, index, generation, tx)?,
         other => return Err(eyre!("지원하지 않는 샘플 형식입니다: {other}")),
     };
-    Ok((stream, rate))
+    Ok(Opened { stream, rate, device: id })
 }
 
 fn build<T>(
@@ -471,7 +517,7 @@ where
             kind => {
                 let message = err.to_string();
                 let kind = match kind {
-                    cpal::ErrorKind::StreamInvalidated => EventKind::Invalidated(message),
+                    cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable => EventKind::Invalidated(message),
                     _ => EventKind::StreamError(message),
                 };
                 let _ = err_tx.send(Event { index, generation, kind });
@@ -621,6 +667,13 @@ mod tests {
         }
         assert!(!reopen.failed(now + REOPEN_DELAY));
         assert!(reopen.failed(now + REOPEN_DELAY + REOPEN_RESET * 2));
+    }
+
+    #[test]
+    fn 출력이_녹음할_수_있는_다른_장치로_바뀔_때만_옮긴다() {
+        assert!(output_moved(Some(&"airpods"), Some(&"speaker")));
+        assert!(!output_moved(Some(&"speaker"), Some(&"speaker")));
+        assert!(!output_moved(Some(&"airpods"), None), "녹음할 수 없는 장치로는 옮기지 않는다");
     }
 
     #[test]
